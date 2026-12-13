@@ -13,6 +13,7 @@ import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import javax.net.ssl.SSLSocket
 
 sealed class AudioStreamState {
@@ -63,6 +64,8 @@ class HardwareAudioStreamClient {
                 }
             }
             socket = activeSocket
+            // Short read timeout so a stalled host can't block cancellation
+            activeSocket.soTimeout = 500
 
             val handshake = JSONObject()
                 .put("token", sessionToken)
@@ -107,11 +110,22 @@ class HardwareAudioStreamClient {
 
             val input = activeSocket.getInputStream()
             val pcmBuf = ByteArray(1920) // ~10ms of 48kHz stereo 16-bit PCM
+            val frameBytes = 4 // 16-bit stereo
+            var carry = 0 // bytes of an incomplete sample frame kept at the start of pcmBuf
             var lastMutedState = isMuted
 
             while (currentCoroutineContext().isActive) {
-                val n = input.read(pcmBuf)
-                if (n <= 0) break
+                val read = try {
+                    input.read(pcmBuf, carry, pcmBuf.size - carry)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                }
+                if (read <= 0) break
+                // TCP can split anywhere; only hand whole sample frames to AudioTrack so channels
+                // and byte order never drift (which sounds like loud static).
+                val available = carry + read
+                val n = available - (available % frameBytes)
+                carry = available - n
 
                 val mutedNow = isMuted
                 if (mutedNow != lastMutedState) {
@@ -119,8 +133,11 @@ class HardwareAudioStreamClient {
                     track.setVolume(if (mutedNow) 0f else 1f)
                     emit(if (mutedNow) AudioStreamState.Muted(sampleRate) else AudioStreamState.Live(sampleRate, useTls))
                 }
-                if (!mutedNow) {
+                if (!mutedNow && n > 0) {
                     track.write(pcmBuf, 0, n)
+                }
+                if (carry > 0) {
+                    System.arraycopy(pcmBuf, n, pcmBuf, 0, carry)
                 }
             }
         } catch (e: Exception) {

@@ -108,10 +108,11 @@ class HomeLinkHostClient {
         val cleanIp = ipAddress.trim()
         if (cleanIp.isBlank()) return@withContext null
 
-        // Try TLS (HTTPS) first; fall back to HTTP only if the host does not have openssl/TLS active
+        // Try TLS (HTTPS) first; fall back to HTTP only if the host does not have openssl/TLS active.
+        // The plain-HTTP fallback never carries the session token, and pairing refuses to run over it.
         fetchStatusInternal(cleanIp, apiPort, useTls = true, sessionToken = sessionToken, expectedCertSha256 = expectedCertSha256)
             ?: if (expectedCertSha256.isNullOrBlank()) {
-                fetchStatusInternal(cleanIp, apiPort, useTls = false, sessionToken = sessionToken, expectedCertSha256 = null)
+                fetchStatusInternal(cleanIp, apiPort, useTls = false, sessionToken = null, expectedCertSha256 = null)
             } else {
                 null
             }
@@ -174,6 +175,13 @@ class HomeLinkHostClient {
         expectedCertSha256: String? = null
     ): PairHostResult = withContext(Dispatchers.IO) {
         val cleanIp = ipAddress.trim()
+        if (!useTls) {
+            // Never send the PIN (or receive the session token and input key) in plain text.
+            return@withContext PairHostResult.Error(
+                "HomeLink Host at $cleanIp isn't using encryption (TLS), so the PIN wasn't sent. " +
+                    "Install openssl on your Steam Machine and restart HomeLink Host."
+            )
+        }
         var observedSha = ""
         try {
             val conn = openConnection(

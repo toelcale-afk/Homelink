@@ -358,7 +358,13 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val validPort = port.coerceIn(1, 65535)
-        inputRouter.connectDirectCable(cleanIp, validPort)
+        // HomeLink Host only accepts encrypted input from a PIN-paired client.
+        val session = pairedSessions[cleanIp]
+        if (session == null || session.udpKeyHex.isBlank()) {
+            showMessage("Pair with the 4-digit PIN shown in HomeLink Host first, so input to $cleanIp is encrypted.")
+            return
+        }
+        inputRouter.connectDirectCable(cleanIp, validPort, session.udpKeyHex)
         updatePreferences {
             it.copy(
                 preferredTransport = InputTransportMode.DIRECT_CABLE_UDP,

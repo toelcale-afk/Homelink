@@ -1134,8 +1134,12 @@ private fun ShadowCastCameraSurface(
     DisposableEffect(cameraIndex, lifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
+        var disposed = false
 
         providerFuture.addListener({
+            // The provider can arrive after this effect was disposed; binding then would leave the
+            // capture card running with no preview on screen.
+            if (disposed) return@addListener
             try {
                 val cameraProvider = providerFuture.get()
                 val ordered = cameraProvider.availableCameraInfos.sortedBy { info ->
@@ -1205,6 +1209,7 @@ private fun ShadowCastCameraSurface(
         }, mainExecutor)
 
         onDispose {
+            disposed = true
             try {
                 providerFuture.get().unbindAll()
             } catch (_: Exception) {
