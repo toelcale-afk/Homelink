@@ -349,6 +349,109 @@ class HomeLinkProtocolAndHostTest {
     }
 
     @Test
+    fun linuxHostInput_rejectsPlaintextInjectionAndReplays() {
+        val keyHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        val keyBytes = HomeLinkCrypto.hexToBytes(keyHex)
+        val tmpDir = Files.createTempDirectory("homelink_input_guard_").toFile()
+        val probe = DatagramSocket(0)
+        val inputPort = probe.localPort
+        probe.close()
+        try {
+            File(tmpDir, "homelink_server.py").writeText(extractEmbeddedServerPy())
+
+            fun sealed(json: String): String =
+                HomeLinkCrypto.encryptUdpPacket(json.toByteArray(Charsets.UTF_8), keyBytes)
+                    .joinToString("") { "%02x".format(it) }
+
+            val goodKey = sealed("""{"seq":10,"t":"key_tap","k":"a"}""")
+            val injectedKey = sealed("""{"seq":11,"t":"key_tap","k":"a exec touch /tmp/pwned"}""")
+            val oldSeq = sealed("""{"seq":5,"t":"key_tap","k":"b"}""")
+            val goodMouse = sealed("""{"seq":12,"t":"mouse_rel","dx":3,"dy":-4}""")
+
+            val py = """
+                import json, socket, sys, threading, time
+                sys.path.insert(0, ${"'${tmpDir.absolutePath}'"})
+                import homelink_server as srv
+                sent = []
+                class FakeXdo:
+                    def run(self, line):
+                        sent.append(line)
+                srv.HAS_XDOTOOL = True
+                srv.PersistentXdotool = FakeXdo
+                srv.UDP_KEYS.append(bytes.fromhex('$keyHex'))
+                threading.Thread(target=srv.run_udp_input_server, args=($inputPort,), daemon=True).start()
+                time.sleep(0.5)
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                def send(b):
+                    s.sendto(b, ('127.0.0.1', $inputPort))
+                    time.sleep(0.05)
+                send(json.dumps({'seq': 99, 't': 'key_tap', 'k': 'a exec touch /tmp/pwned'}).encode())
+                send(json.dumps({'seq': 100, 't': 'key_tap', 'k': 'c'}).encode())
+                good = bytes.fromhex('$goodKey')
+                send(good)
+                send(good)
+                send(bytes.fromhex('$injectedKey'))
+                send(bytes.fromhex('$oldSeq'))
+                send(bytes.fromhex('$goodMouse'))
+                time.sleep(0.3)
+                assert sent == ['key a', 'mousemove_relative -- 3 -4'], sent
+                assert srv.safe_key_name('Return') == 'Return'
+                assert srv.safe_key_name('Alt+Tab') == 'Alt+Tab'
+                assert srv.safe_key_name('a\nexec id') == ''
+                assert srv.safe_key_name('a exec id') == ''
+                print('INPUT_GUARD_OK')
+            """.trimIndent()
+            val pb = ProcessBuilder("python3", "-c", py).redirectErrorStream(true)
+            pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().readText()
+            assertTrue(proc.waitFor(20, TimeUnit.SECONDS))
+            assertEquals("Host input guard failed:\n$out", 0, proc.exitValue())
+            assertTrue(out.contains("INPUT_GUARD_OK"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun linuxHostPairing_locksOutAfterRepeatedWrongPins() = runBlocking {
+        val tmpDir = Files.createTempDirectory("homelink_pin_lockout_").toFile()
+        val pyFile = File(tmpDir, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+        val pb = ProcessBuilder("python3", pyFile.absolutePath, "--pin", "5182").redirectErrorStream(true)
+        pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+        val serverProc = pb.start()
+        try {
+            val client = HomeLinkHostClient()
+            var status = client.fetchStatus("127.0.0.1")
+            var attempts = 0
+            while (status == null && attempts < 25) {
+                Thread.sleep(200)
+                status = client.fetchStatus("127.0.0.1")
+                attempts++
+            }
+            assertNotNull("HomeLink Linux Host failed to start", status)
+            val pinned = status!!.certSha256.ifBlank { null }
+            repeat(3) {
+                val bad = client.pairWithPin("127.0.0.1", "0000", useTls = true, expectedCertSha256 = pinned)
+                assertTrue("Wrong PIN should be rejected, got $bad", bad is PairHostResult.Rejected)
+            }
+            // Even the right PIN is refused while pairing is locked out
+            val locked = client.pairWithPin("127.0.0.1", "5182", useTls = true, expectedCertSha256 = pinned)
+            assertTrue("Pairing should be locked after 3 wrong PINs, got $locked", locked is PairHostResult.Rejected)
+            assertTrue((locked as PairHostResult.Rejected).message.contains("Too many wrong PINs"))
+
+            // The app never sends a PIN over plain HTTP
+            val plain = client.pairWithPin("127.0.0.1", "5182", useTls = false)
+            assertTrue("Plain-HTTP pairing must be refused, got $plain", plain is PairHostResult.Error)
+        } finally {
+            serverProc.destroy()
+            serverProc.waitFor(3, TimeUnit.SECONDS)
+            if (serverProc.isAlive) serverProc.destroyForcibly()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun hidKeyMapperAndWakeOnLan_mappingsAreAccurate() {
         assertEquals(0x04.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_A))
         assertEquals(0x1A.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_W))

@@ -13,6 +13,7 @@ import kotlinx.coroutines.isActive
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import javax.net.ssl.SSLSocket
 
 sealed class H264StreamTelemetry {
@@ -101,6 +102,11 @@ class AnnexBNalParser(initialCapacityBytes: Int = 512 * 1024) {
  */
 class HardwareH264StreamClient {
 
+    private companion object {
+        const val READ_TIMEOUT_MS = 500
+        const val MAX_INPUT_WAITS = 12 // ~100 ms worst case before giving up on one NAL unit
+    }
+
     fun streamToSurface(
         hostIp: String,
         h264Port: Int,
@@ -136,6 +142,8 @@ class HardwareH264StreamClient {
                 }
             }
             socket = activeSocket
+            // Short read timeout so a stalled host can't block cancellation (stop / surface destroyed)
+            activeSocket.soTimeout = READ_TIMEOUT_MS
 
             // Send authenticated 1080p stream negotiation header line to HomeLink Host
             val handshake = JSONObject()
@@ -173,8 +181,27 @@ class HardwareH264StreamClient {
             var presentationUs = 0L
             val frameStepUs = (1_000_000L / fps.coerceIn(15, 60))
 
+            fun drainOutput() {
+                var outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
+                while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (outIndex >= 0) {
+                        activeCodec.releaseOutputBuffer(outIndex, true)
+                        framesInWindow++
+                    }
+                    outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
+                }
+            }
+
             fun submitNalUnit(nalData: ByteArray, nalLen: Int, isCodecConfig: Boolean) {
-                val inputIndex = activeCodec.dequeueInputBuffer(8000L)
+                // Wait (while draining decoded frames) for a free input buffer instead of silently
+                // dropping the NAL unit: a dropped SPS/PPS or keyframe corrupts video until the next one.
+                var inputIndex = activeCodec.dequeueInputBuffer(8000L)
+                var waits = 0
+                while (inputIndex < 0 && waits < MAX_INPUT_WAITS) {
+                    drainOutput()
+                    inputIndex = activeCodec.dequeueInputBuffer(8000L)
+                    waits++
+                }
                 if (inputIndex >= 0) {
                     val dst = activeCodec.getInputBuffer(inputIndex)
                     if (dst != null && dst.capacity() >= nalLen) {
@@ -189,18 +216,15 @@ class HardwareH264StreamClient {
                         activeCodec.queueInputBuffer(inputIndex, 0, 0, presentationUs, 0)
                     }
                 }
-                var outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
-                while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    if (outIndex >= 0) {
-                        activeCodec.releaseOutputBuffer(outIndex, true)
-                        framesInWindow++
-                    }
-                    outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
-                }
+                drainOutput()
             }
 
             while (currentCoroutineContext().isActive) {
-                val n = input.read(readBuf)
+                val n = try {
+                    input.read(readBuf)
+                } catch (_: SocketTimeoutException) {
+                    continue // no data yet; loop to re-check cancellation
+                }
                 if (n == -1) break
                 bytesInWindow += n
 

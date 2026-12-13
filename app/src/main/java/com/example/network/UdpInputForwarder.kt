@@ -10,6 +10,8 @@ import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency UDP controller input forwarder using an ordered single-consumer Channel
@@ -39,6 +41,11 @@ class UdpInputForwarder {
     @Volatile
     private var encryptionKeyBytes: ByteArray? = null
 
+    // Strictly increasing per-packet sequence number. The host drops any packet whose seq is not
+    // higher than the last one it accepted, so captured packets cannot be replayed. Seeded from the
+    // clock so a restarted forwarder using the same paired key still sends higher numbers.
+    private val sequence = AtomicLong(0L)
+
     fun start(hostIp: String, inputPort: Int, udpKeyHex: String? = null) {
         stop()
         val cleanIp = hostIp.trim()
@@ -48,6 +55,7 @@ class UdpInputForwarder {
         }
         val channel = Channel<ByteArray>(capacity = 96, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         outboundChannel = channel
+        sequence.set(System.currentTimeMillis() * 1000L)
         senderJob = scope.launch {
             try {
                 val addr = InetAddress.getByName(cleanIp)
@@ -79,7 +87,7 @@ class UdpInputForwarder {
     fun sendMouseMove(normalizedX: Float, normalizedY: Float) {
         val x = normalizedX.coerceIn(0f, 1f)
         val y = normalizedY.coerceIn(0f, 1f)
-        sendPayload("""{"t":"mouse_move","x":${"%.4f".format(x)},"y":${"%.4f".format(y)}}""")
+        sendPayload("""{"t":"mouse_move","x":${String.format(Locale.US, "%.4f", x)},"y":${String.format(Locale.US, "%.4f", y)}}""")
     }
 
     fun sendMouseRelative(dx: Int, dy: Int) {
@@ -97,29 +105,30 @@ class UdpInputForwarder {
     }
 
     fun sendKey(keyName: String, pressed: Boolean) {
-        val safeKey = keyName.replace("\"", "")
+        val safeKey = keyName.filter { it.isLetterOrDigit() || it == '_' || it == '+' }
         sendPayload("""{"t":"key","k":"$safeKey","p":${if (pressed) 1 else 0}}""")
     }
 
     fun sendKeyTap(keyName: String) {
-        val safeKey = keyName.replace("\"", "")
+        val safeKey = keyName.filter { it.isLetterOrDigit() || it == '_' || it == '+' }
         sendPayload("""{"t":"key_tap","k":"$safeKey"}""")
     }
 
     fun sendGamepadButton(button: String, pressed: Boolean) {
-        val safeBtn = button.replace("\"", "")
+        val safeBtn = button.filter { it.isLetterOrDigit() || it == '_' }
         sendPayload("""{"t":"pad_btn","b":"$safeBtn","p":${if (pressed) 1 else 0}}""")
     }
 
     fun sendGamepadAxis(axis: String, value: Float) {
-        val safeAxis = axis.replace("\"", "")
-        sendPayload("""{"t":"pad_axis","a":"$safeAxis","v":${"%.3f".format(value.coerceIn(-1f, 1f))}}""")
+        val safeAxis = axis.filter { it.isLetterOrDigit() || it == '_' }
+        sendPayload("""{"t":"pad_axis","a":"$safeAxis","v":${String.format(Locale.US, "%.3f", value.coerceIn(-1f, 1f))}}""")
     }
 
     private fun sendPayload(json: String) {
         if (!isActive) return
         val channel = outboundChannel ?: return
-        val rawBytes = json.toByteArray(Charsets.UTF_8)
+        val sequenced = "{\"seq\":${sequence.incrementAndGet()}," + json.substring(1)
+        val rawBytes = sequenced.toByteArray(Charsets.UTF_8)
         val key = encryptionKeyBytes
         val data = if (key != null) HomeLinkCrypto.encryptUdpPacket(rawBytes, key) else rawBytes
         channel.trySend(data)
