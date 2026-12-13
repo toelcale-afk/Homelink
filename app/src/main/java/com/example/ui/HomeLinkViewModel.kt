@@ -63,6 +63,12 @@ data class H264SessionConfig(
 
 class HomeLinkViewModel(application: Application) : AndroidViewModel(application) {
 
+    private companion object {
+        const val DIRECT_CABLE_HOST_IP = "10.42.0.1"
+        const val RECONNECT_ATTEMPTS = 36
+        const val RECONNECT_INTERVAL_MS = 5000L
+    }
+
     private val database = HomeLinkDatabase.getInstance(application)
     private val repository = HomeLinkRepository(
         dao = database.homeLinkDao(),
@@ -410,20 +416,39 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         if (saved.isEmpty()) return
         saved.forEach { pairedSessions[it.ipAddress] = it }
         viewModelScope.launch {
-            for (session in saved) {
-                val status = linuxHostClient.fetchStatus(
-                    ipAddress = session.ipAddress,
-                    sessionToken = session.sessionToken,
-                    expectedCertSha256 = session.certSha256.ifBlank { null }
-                ) ?: continue // host off or on another address right now: keep the pairing
-                if (!status.isPaired) {
-                    forgetPairing(session.ipAddress) // host forgot this device: a new PIN is needed
-                    continue
-                }
-                onRememberedHostOnline(status, session)
-                return@launch
+            // Keep trying for a few minutes, so it also connects when the Steam Machine boots after the app opens
+            repeat(RECONNECT_ATTEMPTS) {
+                if (tryReconnectOnce()) return@launch
+                kotlinx.coroutines.delay(RECONNECT_INTERVAL_MS)
             }
         }
+    }
+
+    private suspend fun tryReconnectOnce(): Boolean {
+        if (_activeLinuxHost.value?.isPaired == true) return true
+        // The direct Ethernet cable address comes first: it needs no router, internet or DNS
+        val candidates = (listOf(DIRECT_CABLE_HOST_IP) + pairedSessions.keys).distinct()
+        for (ip in candidates) {
+            val probe = linuxHostClient.fetchStatus(ipAddress = ip) ?: continue
+            val session = pairedSessions[ip]
+                ?: pairedSessions.values.firstOrNull {
+                    it.certSha256.isNotBlank() && it.certSha256.equals(probe.certSha256, ignoreCase = true)
+                }
+                ?: continue
+            val status = linuxHostClient.fetchStatus(
+                ipAddress = ip,
+                sessionToken = session.sessionToken,
+                expectedCertSha256 = session.certSha256.ifBlank { null }
+            ) ?: continue
+            if (!status.isPaired) {
+                forgetPairing(session.ipAddress) // host forgot this device: a new PIN is needed
+                continue
+            }
+            rememberPairing(ip, session)
+            onRememberedHostOnline(status, session.copy(ipAddress = ip))
+            return true
+        }
+        return false
     }
 
     private fun onRememberedHostOnline(status: LinuxHostStatus, session: PairedHostSession) {
