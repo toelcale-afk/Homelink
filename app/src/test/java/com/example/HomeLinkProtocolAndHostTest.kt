@@ -373,6 +373,46 @@ class HomeLinkProtocolAndHostTest {
     }
 
     @Test
+    fun linuxHost_listsInstalledSteamGamesAsLaunchableApps() {
+        val home = Files.createTempDirectory("homelink_steam_games_").toFile()
+        try {
+            val main = File(home, ".local/share/Steam/steamapps").apply { mkdirs() }
+            val sd = File(home, "sdcard/steamapps").apply { mkdirs() }
+            File(main, "libraryfolders.vdf").writeText(
+                "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\"\t\t\"${File(home, ".local/share/Steam").absolutePath}\"\n }\n" +
+                    " \"1\"\n {\n  \"path\"\t\t\"${File(home, "sdcard").absolutePath}\"\n }\n}\n"
+            )
+            fun manifest(dir: File, id: String, name: String) = File(dir, "appmanifest_$id.acf")
+                .writeText("\"AppState\"\n{\n\t\"appid\"\t\t\"$id\"\n\t\"name\"\t\t\"$name\"\n}\n")
+            manifest(main, "1145360", "Hades")
+            manifest(main, "1493710", "Proton Experimental")
+            manifest(sd, "620", "Portal 2")
+
+            val pyFile = File(home, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+            val py = "import json, sys; sys.path.insert(0, sys.argv[1]); import homelink_server as s; " +
+                "print(json.dumps([[a['id'], a['name'], a['cmd']] for a in s.current_apps()]))"
+            val pb = ProcessBuilder("python3", "-c", py, home.absolutePath).redirectErrorStream(true)
+            pb.environment()["HOME"] = home.absolutePath
+            pb.environment()["HOMELINK_DATA_DIR"] = File(home, "data").absolutePath
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            assertEquals("python failed: $out", 0, proc.waitFor())
+            val apps = org.json.JSONArray(out.lines().last())
+            val ids = (0 until apps.length()).map { apps.getJSONArray(it).getString(0) }
+            assertEquals(
+                listOf("steam_big_picture", "desktop", "steam_client", "game_1145360", "game_620"),
+                ids
+            )
+            val hades = apps.getJSONArray(3)
+            assertEquals("Hades", hades.getString(1))
+            assertEquals("steam://rungameid/1145360", hades.getJSONArray(2).getString(1))
+            assertFalse("Proton is a tool, not a game", ids.contains("game_1493710"))
+        } finally {
+            home.deleteRecursively()
+        }
+    }
+
+    @Test
     fun encryptedUdpPackets_roundTripAndCrossVerifyWithPython() {
         val keyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         val keyBytes = HomeLinkCrypto.hexToBytes(keyHex)

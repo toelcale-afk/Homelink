@@ -441,7 +441,7 @@ fun MoonlightStreamScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                remoteApps.forEach { app ->
+                                remoteApps.filterNot { it.id.startsWith("game_") }.forEach { app ->
                                     Card(
                                         onClick = {
                                             if (!activeHost.isPaired) {
@@ -476,6 +476,57 @@ fun MoonlightStreamScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = SignalEmerald
                                             )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val steamGames = remoteApps.filter { it.id.startsWith("game_") }
+                            if (steamGames.isNotEmpty()) {
+                                Text(
+                                    text = "Your Steam Games",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    steamGames.forEach { game ->
+                                        Card(
+                                            onClick = {
+                                                if (!activeHost.isPaired) {
+                                                    pairingTarget = activeHost
+                                                } else {
+                                                    onLaunchApp(activeHost, game, streamW, streamH, selectedFps, bitrateMbps)
+                                                }
+                                            },
+                                            shape = MaterialTheme.shapes.medium,
+                                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("launch_app_${game.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.SportsEsports,
+                                                    contentDescription = null,
+                                                    tint = ElectricCyan
+                                                )
+                                                Text(
+                                                    text = game.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "Play",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = SignalEmerald
+                                                )
+                                            }
                                         }
                                     }
                                 }
