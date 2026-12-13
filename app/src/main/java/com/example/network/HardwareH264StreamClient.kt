@@ -24,7 +24,9 @@ sealed class H264StreamTelemetry {
         val bitrateMbps: Double,
         val width: Int,
         val height: Int,
-        val isEncrypted: Boolean
+        val isEncrypted: Boolean,
+        /** Average time from a frame arriving on this device to it being shown, in ms. */
+        val decodeLatencyMs: Int = 0
     ) : H264StreamTelemetry()
 
     data class Error(val message: String) : H264StreamTelemetry()
@@ -235,10 +237,20 @@ class HardwareH264StreamClient {
             var presentationUs = 0L
             val frameStepUs = (1_000_000L / fps.coerceIn(15, 60))
 
+            // presentation time -> time the frame arrived, to measure on-device decode delay
+            val arrivalByPts = HashMap<Long, Long>()
+            var latencySumMs = 0L
+            var latencyCount = 0
+
             fun drainOutput(c: MediaCodec) {
                 var outIndex = c.dequeueOutputBuffer(bufferInfo, 0L)
                 while (outIndex >= 0 || outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (outIndex >= 0) {
+                        arrivalByPts.remove(bufferInfo.presentationTimeUs)?.let {
+                            latencySumMs += System.currentTimeMillis() - it
+                            latencyCount++
+                        }
+                        // Show every frame the moment it is decoded: no render scheduling or extra buffering
                         c.releaseOutputBuffer(outIndex, true)
                         framesInWindow++
                         totalFramesDecoded++
@@ -256,8 +268,11 @@ class HardwareH264StreamClient {
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                    if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    if (lowLatency) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
                     }
                 }
                 val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -287,6 +302,8 @@ class HardwareH264StreamClient {
                     if (dst != null && dst.capacity() >= bytes.size) {
                         dst.clear()
                         dst.put(bytes)
+                        if (arrivalByPts.size > 120) arrivalByPts.clear() // decoder dropped frames; don't grow
+                        arrivalByPts[presentationUs] = System.currentTimeMillis()
                         c.queueInputBuffer(inputIndex, 0, bytes.size, presentationUs, flags)
                         presentationUs += frameStepUs
                     } else {
@@ -353,7 +370,10 @@ class HardwareH264StreamClient {
                     val liveFps = ((framesInWindow * 1000L) / elapsed).toInt()
                     val mbps = (bytesInWindow * 8.0) / (elapsed * 1000.0)
                     if (totalFramesDecoded > 0L) {
-                        emit(H264StreamTelemetry.Live(liveFps, mbps, width, height, isEncrypted = useTls))
+                        val decodeMs = if (latencyCount > 0) (latencySumMs / latencyCount).toInt() else 0
+                        emit(H264StreamTelemetry.Live(liveFps, mbps, width, height, isEncrypted = useTls, decodeLatencyMs = decodeMs))
+                        latencySumMs = 0L
+                        latencyCount = 0
                     }
                     framesInWindow = 0
                     bytesInWindow = 0L

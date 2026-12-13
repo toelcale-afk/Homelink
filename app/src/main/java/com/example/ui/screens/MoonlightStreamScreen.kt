@@ -152,7 +152,7 @@ fun MoonlightStreamScreen(
 
     var manualIp by remember(preferences.lastDirectCableIp) { mutableStateOf(preferences.lastDirectCableIp) }
     var selectedFps by remember { mutableIntStateOf(60) }
-    var bitrateMbps by remember { mutableIntStateOf(25) }
+    var bitrateMbps by remember { mutableIntStateOf(20) } // 20 Mbps 1080p60 is steadier on Wi-Fi than 25
     var pairingTarget by remember { mutableStateOf<LinuxHostStatus?>(null) }
 
     BoxWithConstraints(
@@ -853,6 +853,9 @@ private fun HardwareH264PlayerStage(
                         )
                         Text("${telemetry.fps} FPS", style = MaterialTheme.typography.labelMedium, color = SignalEmerald)
                         Text("${"%.1f".format(telemetry.bitrateMbps)} Mbps", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                        if (telemetry.decodeLatencyMs > 0) {
+                            Text("${telemetry.decodeLatencyMs} ms decode", style = MaterialTheme.typography.labelMedium, color = TelemetryAmber)
+                        }
                     }
                     is H264StreamTelemetry.Connecting, null -> {
                         Text("Establishing TLS 1080p…", style = MaterialTheme.typography.labelSmall, color = TelemetryAmber)
