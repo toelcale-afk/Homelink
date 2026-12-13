@@ -2,12 +2,13 @@ package com.example.network
 
 object HostBridgeScriptProvider {
 
+    // Static 10.42.0.1/24: SteamOS has no dnsmasq, so NetworkManager "shared" mode (DHCP) fails there.
     // Never takes over the Ethernet port that carries the internet (the default route): doing so
     // deactivates "Wired connection 1" and cuts the Steam Machine off the network.
     const val DIRECT_ETHERNET_CMD =
         "IF=\$(ip -o link show | awk -F': ' -v d=\"\$(ip route | awk '/default/ {print \$5; exit}')\" '\$2 ~ /^(enp|eth|enx)/ && \$2 != d {print \$2; exit}'); " +
             "if [ -z \"\$IF\" ]; then echo 'No free Ethernet port: the wired port is your internet connection. Use Wi-Fi for HomeLink, or unplug the router cable first.'; " +
-            "else nmcli con add type ethernet ifname \"\$IF\" con-name DirectChromebook ipv4.method shared ipv6.method ignore && nmcli con up DirectChromebook; fi"
+            "else nmcli con add type ethernet ifname \"\$IF\" con-name DirectChromebook ipv4.method manual ipv4.addresses 10.42.0.1/24 ipv6.method ignore connection.autoconnect-priority 10 && nmcli con up DirectChromebook && echo 'Now set the Chromebook Ethernet to IP 10.42.0.2, mask 255.255.255.0, gateway 10.42.0.1'; fi"
 
     const val DIRECT_HOTSPOT_CMD =
         "nmcli dev wifi hotspot ifname wlan0 ssid SteamMachineDirect password homelinkpass"
