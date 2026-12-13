@@ -413,6 +413,67 @@ class HomeLinkProtocolAndHostTest {
     }
 
     @Test
+    fun linuxHost_remembersPairingAcrossRestartUntilForgotten() = runBlocking {
+        val tmpDir = Files.createTempDirectory("homelink_remember_").toFile()
+        val pyFile = File(tmpDir, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+        fun startHost(vararg extra: String): Process {
+            val pb = ProcessBuilder(listOf("python3", pyFile.absolutePath, "--pin", "8642") + extra)
+                .redirectErrorStream(true).redirectOutput(File("/dev/null"))
+            pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+            return pb.start()
+        }
+        val client = HomeLinkHostClient()
+        suspend fun waitForStatus(token: String?, cert: String?): com.example.network.LinuxHostStatus? {
+            repeat(25) {
+                client.fetchStatus("127.0.0.1", sessionToken = token, expectedCertSha256 = cert)?.let { return it }
+                Thread.sleep(200)
+            }
+            return null
+        }
+        fun stop(p: Process) {
+            p.destroy()
+            p.waitFor(3, TimeUnit.SECONDS)
+            if (p.isAlive) p.destroyForcibly()
+            Thread.sleep(300)
+        }
+        var host = startHost()
+        try {
+            val status = waitForStatus(null, null)
+            assertNotNull(status)
+            val pair = client.pairWithPin(
+                ipAddress = "127.0.0.1",
+                pin = "8642",
+                useTls = status!!.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null }
+            )
+            val session = (pair as PairHostResult.Paired).session
+            stop(host)
+
+            val saved = File(tmpDir, "paired_devices.json")
+            assertTrue("Pairing should be saved", saved.exists())
+            assertEquals("Saved pairings must be private", "rw-------",
+                java.nio.file.Files.getPosixFilePermissions(saved.toPath()).let { java.nio.file.attribute.PosixFilePermissions.toString(it) })
+
+            host = startHost()
+            val afterRestart = waitForStatus(session.sessionToken, session.certSha256.ifBlank { null })
+            assertNotNull(afterRestart)
+            assertTrue("Same token must still be paired after a host restart", afterRestart!!.isPaired)
+            assertEquals("Certificate must stay the same, so the app's pin still matches", session.certSha256, afterRestart.certSha256)
+            stop(host)
+
+            val forget = startHost("--forget-devices")
+            forget.waitFor(10, TimeUnit.SECONDS)
+            host = startHost()
+            val afterForget = waitForStatus(session.sessionToken, session.certSha256.ifBlank { null })
+            assertNotNull(afterForget)
+            assertFalse("Forgotten device must need a new PIN", afterForget!!.isPaired)
+        } finally {
+            stop(host)
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun encryptedUdpPackets_roundTripAndCrossVerifyWithPython() {
         val keyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         val keyBytes = HomeLinkCrypto.hexToBytes(keyHex)

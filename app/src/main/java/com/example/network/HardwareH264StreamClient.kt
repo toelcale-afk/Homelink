@@ -252,6 +252,10 @@ class HardwareH264StreamClient {
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024)
                     setByteBuffer("csd-0", ByteBuffer.wrap(spsBytes))
                     setByteBuffer("csd-1", ByteBuffer.wrap(ppsBytes))
+                    // HomeLink Host encodes BT.709 limited range; say so in case the decoder ignores the stream's tags
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }

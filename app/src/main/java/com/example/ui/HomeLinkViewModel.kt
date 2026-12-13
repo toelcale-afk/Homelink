@@ -156,6 +156,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     private var h264StreamJob: Job? = null
     private var audioStreamJob: Job? = null
     private val pairedSessions = mutableMapOf<String, PairedHostSession>()
+    private val pairedSessionStore = com.example.data.local.PairedSessionStore(application)
     private var attachedH264Surface: Surface? = null
     private var failedPinAttempts: Int = 0
     private var pinLockoutUntilMs: Long = 0L
@@ -163,6 +164,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     init {
         shadowCastDetector.startMonitoring()
         refreshEnvironmentInfo()
+        reconnectRememberedHosts()
         viewModelScope.launch {
             preferences.collect { prefs ->
                 inputRouter.mouseSensitivity = prefs.mouseSensitivity
@@ -230,7 +232,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                 is PairHostResult.Paired -> {
                     failedPinAttempts = 0
                     val session = res.session
-                    pairedSessions[cleanIp] = session
+                    rememberPairing(cleanIp, session)
                     refreshActiveStreamSession(cleanIp, session)
                     val refreshed = status.copy(
                         isPaired = true,
@@ -382,6 +384,85 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         showMessage("Direct cable input disconnected.")
     }
 
+    // === Remembered pairings: pair once, reconnect automatically ===
+
+    private fun rememberPairing(ipAddress: String, session: PairedHostSession) {
+        // One pairing per host: drop older entries for the same host (same pinned certificate)
+        if (session.certSha256.isNotBlank()) {
+            pairedSessions.entries.removeAll { it.key != ipAddress && it.value.certSha256 == session.certSha256 }
+        }
+        pairedSessions[ipAddress] = session.copy(ipAddress = ipAddress)
+        pairedSessionStore.save(pairedSessions.values)
+    }
+
+    private fun forgetPairing(ipAddress: String) {
+        if (pairedSessions.remove(ipAddress) != null) {
+            pairedSessionStore.save(pairedSessions.values)
+        }
+    }
+
+    /**
+     * On app start, reconnects to every host paired before, with no PIN: checks the saved token is
+     * still accepted (the host can forget devices), then selects the host and links encrypted input.
+     */
+    private fun reconnectRememberedHosts() {
+        val saved = pairedSessionStore.load()
+        if (saved.isEmpty()) return
+        saved.forEach { pairedSessions[it.ipAddress] = it }
+        viewModelScope.launch {
+            for (session in saved) {
+                val status = linuxHostClient.fetchStatus(
+                    ipAddress = session.ipAddress,
+                    sessionToken = session.sessionToken,
+                    expectedCertSha256 = session.certSha256.ifBlank { null }
+                ) ?: continue // host off or on another address right now: keep the pairing
+                if (!status.isPaired) {
+                    forgetPairing(session.ipAddress) // host forgot this device: a new PIN is needed
+                    continue
+                }
+                onRememberedHostOnline(status, session)
+                return@launch
+            }
+        }
+    }
+
+    private fun onRememberedHostOnline(status: LinuxHostStatus, session: PairedHostSession) {
+        val paired = status.copy(isPaired = true, isTlsEnabled = session.isTlsEnabled, certSha256 = session.certSha256)
+        _discoveredLinuxHosts.update { list ->
+            if (list.any { it.ipAddress == paired.ipAddress }) {
+                list.map { if (it.ipAddress == paired.ipAddress) paired else it }
+            } else {
+                list + paired
+            }
+        }
+        selectLinuxHost(paired)
+        if (bluetoothHidState.value !is BluetoothHidUiState.Connected) {
+            inputRouter.connectDirectCable(
+                ip = paired.ipAddress,
+                port = paired.inputPort,
+                udpKeyHex = session.udpKeyHex
+            )
+        }
+        showMessage("Reconnected to ${session.hostname.ifBlank { paired.hostname }} (no PIN needed)")
+    }
+
+    /** A discovered host whose certificate matches a saved pairing is the same Steam Machine, maybe on a new IP. */
+    private fun adoptRememberedPairing(found: LinuxHostStatus) {
+        if (pairedSessions.containsKey(found.ipAddress) || found.certSha256.isBlank()) return
+        val match = pairedSessions.values.firstOrNull { it.certSha256.equals(found.certSha256, ignoreCase = true) } ?: return
+        viewModelScope.launch {
+            val status = linuxHostClient.fetchStatus(
+                ipAddress = found.ipAddress,
+                sessionToken = match.sessionToken,
+                expectedCertSha256 = match.certSha256
+            ) ?: return@launch
+            if (status.isPaired) {
+                rememberPairing(found.ipAddress, match)
+                onRememberedHostOnline(status, match.copy(ipAddress = found.ipAddress))
+            }
+        }
+    }
+
     // === Moonlight-style Linux Host Discovery, PIN Pairing & Hardware H.264 Stream ===
 
     fun scanForLinuxHosts() {
@@ -396,6 +477,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                     _discoveredLinuxHosts.update { existing ->
                         if (existing.any { it.ipAddress == found.ipAddress }) existing else existing + found
                     }
+                    adoptRememberedPairing(found)
                 }
             _isScanningLinuxHosts.value = false
             val count = _discoveredLinuxHosts.value.size
@@ -456,7 +538,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
             ) {
                 is PairHostResult.Paired -> {
                     val session = res.session
-                    pairedSessions[host.ipAddress] = session
+                    rememberPairing(host.ipAddress, session)
                     refreshActiveStreamSession(host.ipAddress, session)
                     val refreshed = linuxHostClient.fetchStatus(
                         ipAddress = host.ipAddress,
