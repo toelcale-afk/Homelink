@@ -1,0 +1,407 @@
+package com.example
+
+import android.view.KeyEvent
+import com.example.hardware.ShadowCastDetector
+import com.example.input.HidKeyMapper
+import com.example.network.HomeLinkCrypto
+import com.example.network.HomeLinkHostClient
+import com.example.network.LinuxHostBundleProvider
+import com.example.network.PairHostResult
+import com.example.network.UdpInputForwarder
+import com.example.network.WakeOnLanSender
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class HomeLinkProtocolAndHostTest {
+
+    private fun extractBlock(startMarker: String, endMarker: String): String {
+        val script = LinuxHostBundleProvider.LINUX_INSTALLER_SCRIPT
+        val startIdx = script.indexOf(startMarker)
+        val endIdx = script.indexOf(endMarker)
+        assertTrue("Missing start marker: $startMarker", startIdx >= 0)
+        assertTrue("Missing end marker: $endMarker", endIdx > startIdx)
+        return script.substring(startIdx + startMarker.length, endIdx)
+    }
+
+    private fun extractEmbeddedServerPy(): String = extractBlock(
+        "cat << 'HOMELINK_PY_EOF' > \"\${INSTALL_DIR}/homelink_server.py\"\n",
+        "\nHOMELINK_PY_EOF\n"
+    )
+
+    private fun extractEmbeddedGuiPy(): String = extractBlock(
+        "cat << 'HOMELINK_GUI_EOF' > \"\${INSTALL_DIR}/homelink_gui.py\"\n",
+        "\nHOMELINK_GUI_EOF\n"
+    )
+
+    private fun extractEmbeddedSteamPy(): String = extractBlock(
+        "cat << 'HOMELINK_STEAM_EOF' > \"\${INSTALL_DIR}/add_to_steam.py\"\n",
+        "\nHOMELINK_STEAM_EOF\n"
+    )
+
+    @Test
+    fun linuxInstallerAndEmbeddedPythonApps_haveValidSyntax() {
+        val tmpDir = Files.createTempDirectory("homelink_syntax_").toFile()
+        try {
+            val shFile = File(tmpDir, "homelink-host-linux.sh").apply {
+                writeText(LinuxHostBundleProvider.LINUX_INSTALLER_SCRIPT)
+            }
+            val bashProc = ProcessBuilder("bash", "-n", shFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val bashOut = bashProc.inputStream.bufferedReader().readText()
+            assertTrue("bash -n timed out", bashProc.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("Bash syntax error:\n$bashOut", 0, bashProc.exitValue())
+
+            val scripts = mapOf(
+                "homelink_server.py" to extractEmbeddedServerPy(),
+                "homelink_gui.py" to extractEmbeddedGuiPy(),
+                "add_to_steam.py" to extractEmbeddedSteamPy()
+            )
+            scripts.forEach { (name, content) ->
+                val pyFile = File(tmpDir, name).apply { writeText(content) }
+                val pyProc = ProcessBuilder("python3", "-m", "py_compile", pyFile.absolutePath)
+                    .redirectErrorStream(true)
+                    .start()
+                val pyOut = pyProc.inputStream.bufferedReader().readText()
+                assertTrue("py_compile timed out for $name", pyProc.waitFor(10, TimeUnit.SECONDS))
+                assertEquals("Python syntax error in $name:\n$pyOut", 0, pyProc.exitValue())
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun addToSteamScript_createsAndUpdatesValidBinaryShortcutsVdf() {
+        val tmpDir = Files.createTempDirectory("homelink_steam_vdf_").toFile()
+        try {
+            val steamPy = File(tmpDir, "add_to_steam.py").apply {
+                writeText(extractEmbeddedSteamPy())
+            }
+            val fakeSteamRoot = File(tmpDir, "Steam")
+            val userConfigDir = File(fakeSteamRoot, "userdata/12345678/config").apply { mkdirs() }
+            val vdfFile = File(userConfigDir, "shortcuts.vdf")
+
+            // First run: create shortcuts.vdf from scratch
+            val run1 = ProcessBuilder(
+                "python3", steamPy.absolutePath,
+                "/home/deck/.local/bin/homelink-steam-app",
+                "/home/deck/.local/share/homelink-host",
+                "/home/deck/.local/share/icons/hicolor/scalable/apps/homelink-host.svg",
+                fakeSteamRoot.absolutePath
+            ).redirectErrorStream(true).start()
+            val out1 = run1.inputStream.bufferedReader().readText()
+            assertTrue(run1.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("add_to_steam run 1 failed:\n$out1", 0, run1.exitValue())
+            assertTrue("shortcuts.vdf should be created", vdfFile.exists() && vdfFile.length() > 50)
+
+            // Second run: idempotent update & .bak creation without duplicating HomeLink Host
+            val run2 = ProcessBuilder(
+                "python3", steamPy.absolutePath,
+                "/home/deck/.local/bin/homelink-steam-app",
+                "/home/deck/.local/share/homelink-host",
+                "/home/deck/.local/share/icons/hicolor/scalable/apps/homelink-host.svg",
+                fakeSteamRoot.absolutePath
+            ).redirectErrorStream(true).start()
+            assertTrue(run2.waitFor(10, TimeUnit.SECONDS))
+            assertEquals(0, run2.exitValue())
+            assertTrue("shortcuts.vdf.bak backup should be created", File(userConfigDir, "shortcuts.vdf.bak").exists())
+
+            // Verify binary VDF parses cleanly with exactly 1 shortcut named 'HomeLink Host'
+            val verifyCode = """
+                import sys
+                sys.path.insert(0, ${"'${tmpDir.absolutePath}'"})
+                import add_to_steam
+                with open(${"'${vdfFile.absolutePath}'"}, 'rb') as f:
+                    parsed, _ = add_to_steam.parse_vdf_map(f.read(), 0)
+                sc = parsed['shortcuts']
+                assert len(sc) == 1, f'Expected 1 shortcut, got {len(sc)}'
+                assert sc['0']['AppName'] == 'HomeLink Host'
+                assert 'homelink-steam-app' in sc['0']['Exe']
+                print('VDF_OK')
+            """.trimIndent()
+            val verifyProc = ProcessBuilder("python3", "-c", verifyCode).redirectErrorStream(true).start()
+            val verifyOut = verifyProc.inputStream.bufferedReader().readText()
+            assertTrue(verifyProc.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("VDF verification failed:\n$verifyOut", 0, verifyProc.exitValue())
+            assertTrue(verifyOut.contains("VDF_OK"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun liveEncryptedLinuxHost_endToEndTlsPairingTokenAndEncryptedUdp() = runBlocking {
+        val tmpDir = Files.createTempDirectory("homelink_e2e_tls_").toFile()
+        val pyFile = File(tmpDir, "homelink_server.py").apply {
+            writeText(extractEmbeddedServerPy())
+        }
+
+        val pb = ProcessBuilder("python3", pyFile.absolutePath, "--pin", "7419")
+            .redirectErrorStream(true)
+        pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+        val serverProc = pb.start()
+
+        try {
+            val client = HomeLinkHostClient()
+
+            // Wait up to 5 seconds for TLS cert generation + HTTPS :47995 bind
+            var initialStatus = client.fetchStatus("127.0.0.1")
+            var attempts = 0
+            while (initialStatus == null && attempts < 25) {
+                Thread.sleep(200)
+                initialStatus = client.fetchStatus("127.0.0.1")
+                attempts++
+            }
+            assertNotNull("HomeLink Linux Host failed to start on 127.0.0.1:47995", initialStatus)
+            val status = initialStatus!!
+            assertTrue("Hostname should not be blank", status.hostname.isNotBlank())
+            assertFalse("Client should not be paired yet", status.isPaired)
+
+            // Unpaired launch MUST be rejected (401 Unauthorized)
+            val unauthorizedLaunch = client.launchApp(
+                ipAddress = "127.0.0.1",
+                appId = "desktop",
+                sessionToken = null,
+                useTls = status.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null }
+            )
+            assertFalse("Unpaired launchApp must be rejected", unauthorizedLaunch)
+
+            // Wrong PIN MUST be rejected
+            val badPair = client.pairWithPin(
+                ipAddress = "127.0.0.1",
+                pin = "0000",
+                useTls = status.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null }
+            )
+            assertTrue("Wrong PIN should return Rejected, got $badPair", badPair is PairHostResult.Rejected)
+
+            // Valid PIN (7419) MUST succeed and return sessionToken + udpKeyHex
+            val goodPair = client.pairWithPin(
+                ipAddress = "127.0.0.1",
+                pin = "7419",
+                useTls = status.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null }
+            )
+            assertTrue("Valid PIN 7419 should return Paired, got $goodPair", goodPair is PairHostResult.Paired)
+            val session = (goodPair as PairHostResult.Paired).session
+            assertEquals(64, session.sessionToken.length)
+            assertEquals(64, session.udpKeyHex.length)
+
+            // Fetch status with session token -> paired == true
+            val pairedStatus = client.fetchStatus(
+                ipAddress = "127.0.0.1",
+                sessionToken = session.sessionToken,
+                expectedCertSha256 = session.certSha256.ifBlank { null }
+            )
+            assertNotNull(pairedStatus)
+            assertTrue("Status should now report paired=true", pairedStatus!!.isPaired)
+
+            // Fetch apps & launch desktop with valid session token
+            val apps = client.fetchApps(
+                ipAddress = "127.0.0.1",
+                useTls = session.isTlsEnabled,
+                expectedCertSha256 = session.certSha256.ifBlank { null }
+            )
+            assertEquals(3, apps.size)
+            assertTrue(
+                "Authorized launchApp should succeed",
+                client.launchApp(
+                    ipAddress = "127.0.0.1",
+                    appId = "desktop",
+                    sessionToken = session.sessionToken,
+                    useTls = session.isTlsEnabled,
+                    expectedCertSha256 = session.certSha256.ifBlank { null }
+                )
+            )
+
+            // Verify pinned TLS H.264 stream socket (:47996) accepts authenticated handshake
+            val streamSock: Socket = if (session.isTlsEnabled) {
+                val factory = HomeLinkCrypto.createPinnedSslSocketFactory(session.certSha256)
+                (factory.createSocket() as SSLSocket).apply {
+                    connect(InetSocketAddress("127.0.0.1", HomeLinkHostClient.DEFAULT_H264_PORT), 2000)
+                    startHandshake()
+                }
+            } else {
+                Socket().apply {
+                    connect(InetSocketAddress("127.0.0.1", HomeLinkHostClient.DEFAULT_H264_PORT), 2000)
+                }
+            }
+            streamSock.use { sock ->
+                assertTrue("Encrypted H.264 stream socket should be connected", sock.isConnected)
+                val handshake = JSONObject()
+                    .put("w", 1280)
+                    .put("h", 720)
+                    .put("fps", 60)
+                    .put("mbps", 10)
+                    .put("token", session.sessionToken)
+                    .toString() + "\n"
+                sock.getOutputStream().write(handshake.toByteArray(Charsets.UTF_8))
+                sock.getOutputStream().flush()
+            }
+
+            // If TLS is active, verify a wrong pinned certificate SHA-256 is rejected!
+            if (session.isTlsEnabled && session.certSha256.isNotBlank()) {
+                val wrongPinStatus = client.fetchStatus(
+                    ipAddress = "127.0.0.1",
+                    sessionToken = session.sessionToken,
+                    expectedCertSha256 = "0".repeat(64)
+                )
+                assertNull("Mismatched TLS cert fingerprint must be rejected", wrongPinStatus)
+            }
+        } finally {
+            serverProc.destroy()
+            serverProc.waitFor(3, TimeUnit.SECONDS)
+            if (serverProc.isAlive) serverProc.destroyForcibly()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedUdpPackets_roundTripAndCrossVerifyWithPython() {
+        val keyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val keyBytes = HomeLinkCrypto.hexToBytes(keyHex)
+        val receiver = DatagramSocket(0)
+        receiver.soTimeout = 2500
+        val forwarder = UdpInputForwarder()
+        val tmpDir = Files.createTempDirectory("homelink_udp_crypto_").toFile()
+
+        try {
+            val serverPy = File(tmpDir, "homelink_server.py").apply {
+                writeText(extractEmbeddedServerPy())
+            }
+
+            forwarder.start("127.0.0.1", receiver.localPort, udpKeyHex = keyHex)
+            var tries = 0
+            while (!forwarder.isActive && tries < 20) {
+                Thread.sleep(50)
+                tries++
+            }
+            assertTrue("UdpInputForwarder should be active", forwarder.isActive)
+            assertTrue("UdpInputForwarder should be encrypted", forwarder.isEncrypted)
+
+            forwarder.sendMouseRelative(18, -11)
+
+            val buf = ByteArray(1024)
+            val pkt = DatagramPacket(buf, buf.size)
+            receiver.receive(pkt)
+            val wireBytes = pkt.data.copyOfRange(0, pkt.length)
+
+            // Wire bytes MUST start with HL1E magic and NOT expose plaintext JSON
+            assertEquals("HL1E", String(wireBytes, 0, 4, Charsets.US_ASCII))
+            assertFalse(String(wireBytes, Charsets.ISO_8859_1).contains("mouse_rel"))
+
+            // Kotlin decrypt succeeds & tampered byte fails HMAC
+            val decryptedKotlin = HomeLinkCrypto.decryptUdpPacket(wireBytes, keyBytes)
+            assertNotNull(decryptedKotlin)
+            val obj = JSONObject(String(decryptedKotlin!!, Charsets.UTF_8))
+            assertEquals("mouse_rel", obj.getString("t"))
+            assertEquals(18, obj.getInt("dx"))
+            assertEquals(-11, obj.getInt("dy"))
+
+            val tampered = wireBytes.clone()
+            tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 0xFF).toByte()
+            assertNull("Tampered UDP packet must fail HMAC verification", HomeLinkCrypto.decryptUdpPacket(tampered, keyBytes))
+
+            // Cross-verify: Python homelink_server.decrypt_udp_packet decrypts Kotlin's exact wire bytes!
+            val wireHex = wireBytes.joinToString("") { "%02x".format(it) }
+            val pyVerify = """
+                import json, sys
+                sys.path.insert(0, ${"'${tmpDir.absolutePath}'"})
+                import homelink_server as srv
+                srv.UDP_KEYS.append(bytes.fromhex('$keyHex'))
+                plain = srv.decrypt_udp_packet(bytes.fromhex('$wireHex'))
+                assert plain is not None, 'Python decrypt returned None'
+                msg = json.loads(plain.decode('utf-8'))
+                assert msg['t'] == 'mouse_rel' and msg['dx'] == 18 and msg['dy'] == -11
+                print('PY_DECRYPT_OK')
+            """.trimIndent()
+            val pyProc = ProcessBuilder("python3", "-c", pyVerify).redirectErrorStream(true).start()
+            val pyOut = pyProc.inputStream.bufferedReader().readText()
+            assertTrue(pyProc.waitFor(10, TimeUnit.SECONDS))
+            assertEquals("Python UDP decrypt failed:\n$pyOut", 0, pyProc.exitValue())
+            assertTrue(pyOut.contains("PY_DECRYPT_OK"))
+        } finally {
+            forwarder.stop()
+            receiver.close()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun hidKeyMapperAndWakeOnLan_mappingsAreAccurate() {
+        assertEquals(0x04.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_A))
+        assertEquals(0x1A.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_W))
+        assertEquals(0x28.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_ENTER))
+        assertEquals(0x29.toByte(), HidKeyMapper.toHidUsageId(KeyEvent.KEYCODE_ESCAPE))
+        assertEquals(HidKeyMapper.MOD_LEFT_SHIFT, HidKeyMapper.modifierMaskForKey(KeyEvent.KEYCODE_SHIFT_LEFT))
+        assertEquals("Return", HidKeyMapper.toXdotoolKeyName(KeyEvent.KEYCODE_ENTER))
+        assertTrue(WakeOnLanSender.isValidMac("AA:BB:CC:DD:EE:FF"))
+        assertFalse(WakeOnLanSender.isValidMac("not-a-mac"))
+    }
+
+    @Test
+    fun shadowCastDetectorAndRandomPinGeneration_workAccurately() {
+        // GENKI ShadowCast 1 (MacroSilicon MS2109 VID 0x534D)
+        val genki1 = ShadowCastDetector.classifyUsbDevice(
+            vendorId = 0x534D,
+            productId = 0x2109,
+            productName = "ShadowCast",
+            manufacturerName = "GENKI",
+            hasVideoInterface = true
+        )
+        assertNotNull(genki1)
+        assertTrue(genki1!!.isKnownShadowCast)
+        assertEquals("ShadowCast", genki1.name)
+
+        // GENKI ShadowCast 2 (VID 0x345F)
+        val genki2 = ShadowCastDetector.classifyUsbDevice(
+            vendorId = 0x345F,
+            productId = 0x2130,
+            productName = null,
+            manufacturerName = null,
+            hasVideoInterface = true
+        )
+        assertNotNull(genki2)
+        assertTrue(genki2!!.isKnownShadowCast)
+
+        // Non-video USB mouse should be ignored
+        val usbMouse = ShadowCastDetector.classifyUsbDevice(
+            vendorId = 0x046D,
+            productId = 0xC52B,
+            productName = "USB Receiver",
+            manufacturerName = "Logitech",
+            hasVideoInterface = false
+        )
+        assertNull(usbMouse)
+
+        // SecureRandom 4-digit PIN generator always outputs 4 digits in 1000..9999 with variety
+        val pins = (1..40).map { HomeLinkCrypto.generateSecureFourDigitPin() }
+        pins.forEach { pin ->
+            assertEquals(4, pin.length)
+            assertTrue(pin.all(Char::isDigit))
+            assertTrue(pin.toInt() in 1000..9999)
+        }
+        assertTrue("Generated PINs should vary randomly", pins.toSet().size > 10)
+    }
+}

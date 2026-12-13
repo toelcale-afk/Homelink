@@ -1,0 +1,45 @@
+<resources>
+    <string name="app_name">HomeLink</string>
+    <string name="app_subtitle">ShadowCast HDMI &amp; Chromebook Controller</string>
+
+    <!-- Navigation -->
+    <string name="nav_play">ShadowCast</string>
+    <string name="nav_stream">Stream</string>
+    <string name="nav_connect">Connect</string>
+    <string name="nav_setup">Linux Host</string>
+
+    <!-- Play Stage -->
+    <string name="play_hero_badge">ZERO WI-FI • SHADOWCAST STAGE</string>
+    <string name="play_hero_title">Watch ShadowCast &amp; Play with Your Chromebook</string>
+    <string name="play_hero_subtitle">Display your Steam Machine HDMI feed right here while your built-in keyboard and trackpad control it directly over Bluetooth or a 1-foot cable.</string>
+    <string name="action_start_shadowcast">Start ShadowCast Video</string>
+    <string name="action_stop_shadowcast">Stop Video</string>
+    <string name="action_lock_pointer">Lock Mouse &amp; Keys</string>
+    <string name="action_unlock_pointer">Unlock Mouse (Esc ×2)</string>
+    <string name="action_switch_camera">Switch Input</string>
+    <string name="action_toggle_hud">Toggle HUD</string>
+    <string name="action_toggle_gamepad">Virtual Pad</string>
+    <string name="action_toggle_fullscreen">Fullscreen</string>
+    <string name="action_toggle_fit">Fit / Fill</string>
+    <string name="action_quick_keys">Quick Keys</string>
+
+    <!-- Connect Hub -->
+    <string name="connect_title">Controller Link</string>
+    <string name="connect_subtitle">Pair your Chromebook as a hardware Bluetooth keyboard &amp; mouse, or fall back to a direct 1-foot cable.</string>
+    <string name="action_activate_bt">Activate Bluetooth Keyboard &amp; Mouse</string>
+    <string name="action_make_discoverable">Make Discoverable</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_link_cable">Link Direct Cable</string>
+    <string name="action_unlink_cable">Disconnect Cable</string>
+    <string name="action_save_machine">Save Machine</string>
+    <string name="action_wake">Wake (WoL)</string>
+    <string name="action_cancel">Cancel</string>
+
+    <!-- Setup Screen -->
+    <string name="setup_title">1-Foot Couch Setup</string>
+    <string name="setup_subtitle">Set up GENKI ShadowCast HDMI video with Bluetooth keyboard/mouse or a direct Ethernet fallback.</string>
+    <string name="action_copy_script">Copy Script</string>
+    <string name="action_share_script">Export .py File</string>
+    <string name="action_copy_command">Copy Command</string>
+    <string name="section_stream_prefs">Display &amp; Controller Preferences</string>
+</resources>

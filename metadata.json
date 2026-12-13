@@ -1,0 +1,6 @@
+{
+  "name": "HomeLink",
+  "description": "Watch your GENKI ShadowCast HDMI feed inside the app while using your Chromebook's built-in keyboard and trackpad as a direct Bluetooth or 1-foot cable controller for your Steam Machine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
