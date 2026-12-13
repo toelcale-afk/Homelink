@@ -2,8 +2,12 @@ package com.example.network
 
 object HostBridgeScriptProvider {
 
+    // Never takes over the Ethernet port that carries the internet (the default route): doing so
+    // deactivates "Wired connection 1" and cuts the Steam Machine off the network.
     const val DIRECT_ETHERNET_CMD =
-        "nmcli con add type ethernet ifname \$(ip -o link show | awk -F': ' '/enp|eth/ {print \$2; exit}') con-name DirectChromebook ipv4.method shared && nmcli con up DirectChromebook"
+        "IF=\$(ip -o link show | awk -F': ' -v d=\"\$(ip route | awk '/default/ {print \$5; exit}')\" '\$2 ~ /^(enp|eth|enx)/ && \$2 != d {print \$2; exit}'); " +
+            "if [ -z \"\$IF\" ]; then echo 'No free Ethernet port: the wired port is your internet connection. Use Wi-Fi for HomeLink, or unplug the router cable first.'; " +
+            "else nmcli con add type ethernet ifname \"\$IF\" con-name DirectChromebook ipv4.method shared ipv6.method ignore && nmcli con up DirectChromebook; fi"
 
     const val DIRECT_HOTSPOT_CMD =
         "nmcli dev wifi hotspot ifname wlan0 ssid SteamMachineDirect password homelinkpass"
