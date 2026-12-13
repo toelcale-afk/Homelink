@@ -277,6 +277,101 @@ class HomeLinkProtocolAndHostTest {
         }
     }
 
+    private fun commandExists(name: String): Boolean =
+        ProcessBuilder("sh", "-c", "command -v $name").start().waitFor() == 0
+
+    private fun openStream(session: com.example.network.PairedHostSession, token: String): Socket {
+        val sock: Socket = if (session.isTlsEnabled) {
+            val factory = HomeLinkCrypto.createPinnedSslSocketFactory(session.certSha256)
+            (factory.createSocket() as SSLSocket).apply {
+                connect(InetSocketAddress("127.0.0.1", HomeLinkHostClient.DEFAULT_H264_PORT), 2000)
+                startHandshake()
+            }
+        } else {
+            Socket().apply { connect(InetSocketAddress("127.0.0.1", HomeLinkHostClient.DEFAULT_H264_PORT), 2000) }
+        }
+        val handshake = JSONObject()
+            .put("w", 1280).put("h", 720).put("fps", 30).put("mbps", 5)
+            .put("token", token)
+            .toString() + "\n"
+        sock.getOutputStream().write(handshake.toByteArray(Charsets.UTF_8))
+        sock.getOutputStream().flush()
+        sock.soTimeout = 15000
+        return sock
+    }
+
+    /**
+     * Pairs with the PIN, then opens the H.264 stream exactly like the app does and checks that
+     * real Annex-B video arrives. Also checks that a token from another pairing gets no video.
+     * Needs ffmpeg and Xvfb (a virtual X display), and is skipped where they are missing.
+     */
+    @Test
+    fun liveLinuxHost_pairThenStreamDeliversH264Video() = runBlocking {
+        org.junit.Assume.assumeTrue("needs ffmpeg and Xvfb", commandExists("ffmpeg") && commandExists("Xvfb"))
+        val display = ":87"
+        val xvfb = ProcessBuilder("Xvfb", display, "-screen", "0", "1280x800x24")
+            .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+        val tmpDir = Files.createTempDirectory("homelink_e2e_stream_").toFile()
+        val pyFile = File(tmpDir, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+        val pb = ProcessBuilder("python3", pyFile.absolutePath, "--pin", "2468")
+            .redirectErrorStream(true).redirectOutput(File("/dev/null"))
+        pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+        pb.environment()["DISPLAY"] = display
+        pb.environment().remove("WAYLAND_DISPLAY")
+        pb.environment()["XDG_SESSION_TYPE"] = "x11"
+        val serverProc = pb.start()
+        try {
+            val client = HomeLinkHostClient()
+            var status = client.fetchStatus("127.0.0.1")
+            var attempts = 0
+            while (status == null && attempts < 25) {
+                Thread.sleep(200)
+                status = client.fetchStatus("127.0.0.1")
+                attempts++
+            }
+            assertNotNull("HomeLink Linux Host failed to start", status)
+            val pair = client.pairWithPin(
+                ipAddress = "127.0.0.1",
+                pin = "2468",
+                useTls = status!!.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null }
+            )
+            assertTrue("Pairing should succeed, got $pair", pair is PairHostResult.Paired)
+            val session = (pair as PairHostResult.Paired).session
+
+            // A token the host never issued (e.g. from before a host restart) gets no video
+            openStream(session, "f".repeat(64)).use { sock ->
+                assertEquals("Unknown token must be refused", -1, sock.getInputStream().read(ByteArray(64)))
+            }
+
+            // The freshly paired token gets real H.264 (Annex-B start code + SPS NAL)
+            openStream(session, session.sessionToken).use { sock ->
+                val input = sock.getInputStream()
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(16384)
+                val deadline = System.currentTimeMillis() + 15000
+                while (buf.size() < 4096 && System.currentTimeMillis() < deadline) {
+                    val n = input.read(chunk)
+                    if (n == -1) break
+                    buf.write(chunk, 0, n)
+                }
+                val bytes = buf.toByteArray()
+                assertTrue("Expected H.264 video after pairing, got ${bytes.size} bytes", bytes.size >= 4096)
+                val hasSps = (0 until bytes.size - 4).any { i ->
+                    bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 1.toByte() &&
+                        (bytes[i + 3].toInt() and 0x1F) == 7
+                }
+                assertTrue("Stream should contain an H.264 SPS NAL unit", hasSps)
+            }
+        } finally {
+            serverProc.destroy()
+            serverProc.waitFor(3, TimeUnit.SECONDS)
+            if (serverProc.isAlive) serverProc.destroyForcibly()
+            xvfb.destroy()
+            tmpDir.deleteRecursively()
+        }
+    }
+
     @Test
     fun encryptedUdpPackets_roundTripAndCrossVerifyWithPython() {
         val keyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

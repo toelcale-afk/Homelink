@@ -177,6 +177,7 @@ class HardwareH264StreamClient {
 
             var framesInWindow = 0
             var bytesInWindow = 0L
+            var totalBytes = 0L
             var windowStartMs = System.currentTimeMillis()
             var presentationUs = 0L
             val frameStepUs = (1_000_000L / fps.coerceIn(15, 60))
@@ -225,8 +226,23 @@ class HardwareH264StreamClient {
                 } catch (_: SocketTimeoutException) {
                     continue // no data yet; loop to re-check cancellation
                 }
-                if (n == -1) break
+                if (n == -1) {
+                    // The host closes the socket without sending video when it rejects the session
+                    // token (e.g. HomeLink Host was restarted, so earlier pairings are gone) or when
+                    // its encoder fails. Say so instead of leaving the screen on "Connecting".
+                    emit(
+                        H264StreamTelemetry.Error(
+                            if (totalBytes == 0L) {
+                                "HomeLink Host closed the stream before sending video. If HomeLink Host was restarted, pair again with the PIN it shows now. Otherwise check ~/.local/share/homelink-host/ffmpeg.log on the Steam Machine."
+                            } else {
+                                "HomeLink Host ended the video stream."
+                            }
+                        )
+                    )
+                    break
+                }
                 bytesInWindow += n
+                totalBytes += n
 
                 parser.feed(readBuf, n, ::submitNalUnit)
 

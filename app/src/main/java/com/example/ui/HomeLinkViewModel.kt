@@ -156,6 +156,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     private var h264StreamJob: Job? = null
     private var audioStreamJob: Job? = null
     private val pairedSessions = mutableMapOf<String, PairedHostSession>()
+    private var attachedH264Surface: Surface? = null
     private var failedPinAttempts: Int = 0
     private var pinLockoutUntilMs: Long = 0L
 
@@ -230,6 +231,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                     failedPinAttempts = 0
                     val session = res.session
                     pairedSessions[cleanIp] = session
+                    refreshActiveStreamSession(cleanIp, session)
                     val refreshed = status.copy(
                         isPaired = true,
                         isTlsEnabled = session.isTlsEnabled,
@@ -455,6 +457,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                 is PairHostResult.Paired -> {
                     val session = res.session
                     pairedSessions[host.ipAddress] = session
+                    refreshActiveStreamSession(host.ipAddress, session)
                     val refreshed = linuxHostClient.fetchStatus(
                         ipAddress = host.ipAddress,
                         apiPort = host.apiPort,
@@ -523,8 +526,36 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun attachH264Surface(surface: Surface) {
+    /**
+     * A new PIN pairing replaces the host's session token (the host forgets old tokens when it
+     * restarts). Point an open stream at the new token so it isn't rejected, and reconnect it.
+     */
+    private fun refreshActiveStreamSession(ipAddress: String, session: PairedHostSession) {
         val config = _activeH264Session.value ?: return
+        if (config.host.ipAddress != ipAddress) return
+        _activeH264Session.value = config.copy(
+            sessionToken = session.sessionToken,
+            useTls = session.isTlsEnabled,
+            certSha256 = session.certSha256.ifBlank { null }
+        )
+        attachedH264Surface?.takeIf { it.isValid }?.let { attachH264Surface(it) }
+    }
+
+    fun attachH264Surface(surface: Surface) {
+        attachedH264Surface = surface
+        val stored = _activeH264Session.value ?: return
+        // Always stream with the newest pairing for this host, never a token from an older pairing
+        val latest = pairedSessions[stored.host.ipAddress]
+        val config = if (latest != null && latest.sessionToken.isNotBlank()) {
+            stored.copy(
+                sessionToken = latest.sessionToken,
+                useTls = latest.isTlsEnabled,
+                certSha256 = latest.certSha256.ifBlank { null }
+            )
+        } else {
+            stored
+        }
+        _h264Telemetry.value = H264StreamTelemetry.Connecting
         h264StreamJob?.cancel()
         h264StreamJob = viewModelScope.launch {
             h264StreamClient.streamToSurface(
@@ -558,6 +589,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun detachH264Surface() {
+        attachedH264Surface = null
         h264StreamJob?.cancel()
         h264StreamJob = null
         audioStreamJob?.cancel()
