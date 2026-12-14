@@ -10,8 +10,9 @@ object HostBridgeScriptProvider {
             "if [ -z \"\$IF\" ]; then echo 'No free Ethernet port: the wired port is your internet connection. Use Wi-Fi for HomeLink, or unplug the router cable first.'; " +
             "else nmcli con add type ethernet ifname \"\$IF\" con-name DirectChromebook ipv4.method manual ipv4.addresses 10.42.0.1/24 ipv6.method ignore connection.autoconnect-priority 10 && nmcli con up DirectChromebook && echo 'Now set the Chromebook Ethernet to IP 10.42.0.2, mask 255.255.255.0, gateway 10.42.0.1'; fi"
 
+    // Steam Machine's own WPA2 Wi-Fi (random password, 5 GHz when possible, address 10.43.0.1)
     const val DIRECT_HOTSPOT_CMD =
-        "nmcli dev wifi hotspot ifname wlan0 ssid SteamMachineDirect password homelinkpass"
+        "bash ~/Downloads/homelink-host-linux.sh --hotspot"
 
     const val ONE_LINE_LAUNCH_CMD =
         "python3 homelink_host.py --port 8765 --input-port 8766 --fps 60 --quality 80"

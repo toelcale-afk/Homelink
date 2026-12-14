@@ -65,6 +65,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
 
     private companion object {
         const val DIRECT_CABLE_HOST_IP = "10.42.0.1"
+        const val HOTSPOT_HOST_IP = "10.43.0.1" // Steam Machine's own Wi-Fi hotspot (homelink-host-linux.sh --hotspot)
         const val RECONNECT_ATTEMPTS = 36
         const val RECONNECT_INTERVAL_MS = 5000L
     }
@@ -426,8 +427,8 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun tryReconnectOnce(): Boolean {
         if (_activeLinuxHost.value?.isPaired == true) return true
-        // The direct Ethernet cable address comes first: it needs no router, internet or DNS
-        val candidates = (listOf(DIRECT_CABLE_HOST_IP) + pairedSessions.keys).distinct()
+        // The direct cable and the Steam Machine's own hotspot come first: no router, internet or DNS
+        val candidates = (listOf(DIRECT_CABLE_HOST_IP, HOTSPOT_HOST_IP) + pairedSessions.keys).distinct()
         for (ip in candidates) {
             val probe = linuxHostClient.fetchStatus(ipAddress = ip) ?: continue
             val session = pairedSessions[ip]
