@@ -63,6 +63,13 @@ data class H264SessionConfig(
 
 class HomeLinkViewModel(application: Application) : AndroidViewModel(application) {
 
+    private companion object {
+        const val DIRECT_CABLE_HOST_IP = "10.42.0.1"
+        const val HOTSPOT_HOST_IP = "10.43.0.1" // Steam Machine's own Wi-Fi hotspot (homelink-host-linux.sh --hotspot)
+        const val RECONNECT_ATTEMPTS = 36
+        const val RECONNECT_INTERVAL_MS = 5000L
+    }
+
     private val database = HomeLinkDatabase.getInstance(application)
     private val repository = HomeLinkRepository(
         dao = database.homeLinkDao(),
@@ -156,12 +163,15 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     private var h264StreamJob: Job? = null
     private var audioStreamJob: Job? = null
     private val pairedSessions = mutableMapOf<String, PairedHostSession>()
+    private val pairedSessionStore = com.example.data.local.PairedSessionStore(application)
+    private var attachedH264Surface: Surface? = null
     private var failedPinAttempts: Int = 0
     private var pinLockoutUntilMs: Long = 0L
 
     init {
         shadowCastDetector.startMonitoring()
         refreshEnvironmentInfo()
+        reconnectRememberedHosts()
         viewModelScope.launch {
             preferences.collect { prefs ->
                 inputRouter.mouseSensitivity = prefs.mouseSensitivity
@@ -229,7 +239,8 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                 is PairHostResult.Paired -> {
                     failedPinAttempts = 0
                     val session = res.session
-                    pairedSessions[cleanIp] = session
+                    rememberPairing(cleanIp, session)
+                    refreshActiveStreamSession(cleanIp, session)
                     val refreshed = status.copy(
                         isPaired = true,
                         isTlsEnabled = session.isTlsEnabled,
@@ -380,6 +391,104 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         showMessage("Direct cable input disconnected.")
     }
 
+    // === Remembered pairings: pair once, reconnect automatically ===
+
+    private fun rememberPairing(ipAddress: String, session: PairedHostSession) {
+        // One pairing per host: drop older entries for the same host (same pinned certificate)
+        if (session.certSha256.isNotBlank()) {
+            pairedSessions.entries.removeAll { it.key != ipAddress && it.value.certSha256 == session.certSha256 }
+        }
+        pairedSessions[ipAddress] = session.copy(ipAddress = ipAddress)
+        pairedSessionStore.save(pairedSessions.values)
+    }
+
+    private fun forgetPairing(ipAddress: String) {
+        if (pairedSessions.remove(ipAddress) != null) {
+            pairedSessionStore.save(pairedSessions.values)
+        }
+    }
+
+    /**
+     * On app start, reconnects to every host paired before, with no PIN: checks the saved token is
+     * still accepted (the host can forget devices), then selects the host and links encrypted input.
+     */
+    private fun reconnectRememberedHosts() {
+        val saved = pairedSessionStore.load()
+        if (saved.isEmpty()) return
+        saved.forEach { pairedSessions[it.ipAddress] = it }
+        viewModelScope.launch {
+            // Keep trying for a few minutes, so it also connects when the Steam Machine boots after the app opens
+            repeat(RECONNECT_ATTEMPTS) {
+                if (tryReconnectOnce()) return@launch
+                kotlinx.coroutines.delay(RECONNECT_INTERVAL_MS)
+            }
+        }
+    }
+
+    private suspend fun tryReconnectOnce(): Boolean {
+        if (_activeLinuxHost.value?.isPaired == true) return true
+        // The direct cable and the Steam Machine's own hotspot come first: no router, internet or DNS
+        val candidates = (listOf(DIRECT_CABLE_HOST_IP, HOTSPOT_HOST_IP) + pairedSessions.keys).distinct()
+        for (ip in candidates) {
+            val probe = linuxHostClient.fetchStatus(ipAddress = ip) ?: continue
+            val session = pairedSessions[ip]
+                ?: pairedSessions.values.firstOrNull {
+                    it.certSha256.isNotBlank() && it.certSha256.equals(probe.certSha256, ignoreCase = true)
+                }
+                ?: continue
+            val status = linuxHostClient.fetchStatus(
+                ipAddress = ip,
+                sessionToken = session.sessionToken,
+                expectedCertSha256 = session.certSha256.ifBlank { null }
+            ) ?: continue
+            if (!status.isPaired) {
+                forgetPairing(session.ipAddress) // host forgot this device: a new PIN is needed
+                continue
+            }
+            rememberPairing(ip, session)
+            onRememberedHostOnline(status, session.copy(ipAddress = ip))
+            return true
+        }
+        return false
+    }
+
+    private fun onRememberedHostOnline(status: LinuxHostStatus, session: PairedHostSession) {
+        val paired = status.copy(isPaired = true, isTlsEnabled = session.isTlsEnabled, certSha256 = session.certSha256)
+        _discoveredLinuxHosts.update { list ->
+            if (list.any { it.ipAddress == paired.ipAddress }) {
+                list.map { if (it.ipAddress == paired.ipAddress) paired else it }
+            } else {
+                list + paired
+            }
+        }
+        selectLinuxHost(paired)
+        if (bluetoothHidState.value !is BluetoothHidUiState.Connected) {
+            inputRouter.connectDirectCable(
+                ip = paired.ipAddress,
+                port = paired.inputPort,
+                udpKeyHex = session.udpKeyHex
+            )
+        }
+        showMessage("Reconnected to ${session.hostname.ifBlank { paired.hostname }} (no PIN needed)")
+    }
+
+    /** A discovered host whose certificate matches a saved pairing is the same Steam Machine, maybe on a new IP. */
+    private fun adoptRememberedPairing(found: LinuxHostStatus) {
+        if (pairedSessions.containsKey(found.ipAddress) || found.certSha256.isBlank()) return
+        val match = pairedSessions.values.firstOrNull { it.certSha256.equals(found.certSha256, ignoreCase = true) } ?: return
+        viewModelScope.launch {
+            val status = linuxHostClient.fetchStatus(
+                ipAddress = found.ipAddress,
+                sessionToken = match.sessionToken,
+                expectedCertSha256 = match.certSha256
+            ) ?: return@launch
+            if (status.isPaired) {
+                rememberPairing(found.ipAddress, match)
+                onRememberedHostOnline(status, match.copy(ipAddress = found.ipAddress))
+            }
+        }
+    }
+
     // === Moonlight-style Linux Host Discovery, PIN Pairing & Hardware H.264 Stream ===
 
     fun scanForLinuxHosts() {
@@ -394,6 +503,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
                     _discoveredLinuxHosts.update { existing ->
                         if (existing.any { it.ipAddress == found.ipAddress }) existing else existing + found
                     }
+                    adoptRememberedPairing(found)
                 }
             _isScanningLinuxHosts.value = false
             val count = _discoveredLinuxHosts.value.size
@@ -454,7 +564,8 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
             ) {
                 is PairHostResult.Paired -> {
                     val session = res.session
-                    pairedSessions[host.ipAddress] = session
+                    rememberPairing(host.ipAddress, session)
+                    refreshActiveStreamSession(host.ipAddress, session)
                     val refreshed = linuxHostClient.fetchStatus(
                         ipAddress = host.ipAddress,
                         apiPort = host.apiPort,
@@ -523,8 +634,55 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun attachH264Surface(surface: Surface) {
+    /**
+     * A new PIN pairing replaces the host's session token (the host forgets old tokens when it
+     * restarts). Point an open stream at the new token so it isn't rejected, and reconnect it.
+     */
+    private fun refreshActiveStreamSession(ipAddress: String, session: PairedHostSession) {
         val config = _activeH264Session.value ?: return
+        if (config.host.ipAddress != ipAddress) return
+        _activeH264Session.value = config.copy(
+            sessionToken = session.sessionToken,
+            useTls = session.isTlsEnabled,
+            certSha256 = session.certSha256.ifBlank { null }
+        )
+        attachedH264Surface?.takeIf { it.isValid }?.let { attachH264Surface(it) }
+    }
+
+    /**
+     * Keeps Wi-Fi out of power-save and in its low-latency mode while video plays (phones mostly;
+     * a no-op where the system does not support it).
+     */
+    private val streamWifiLock: android.net.wifi.WifiManager.WifiLock? by lazy {
+        runCatching {
+            val wifi = getApplication<Application>().applicationContext
+                .getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val mode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "HomeLink:stream").apply { setReferenceCounted(false) }
+        }.getOrNull()
+    }
+
+    fun attachH264Surface(surface: Surface) {
+        attachedH264Surface = surface
+        runCatching { streamWifiLock?.acquire() }
+        val stored = _activeH264Session.value ?: return
+        // Always stream with the newest pairing for this host, never a token from an older pairing
+        val latest = pairedSessions[stored.host.ipAddress]
+        val config = if (latest != null && latest.sessionToken.isNotBlank()) {
+            stored.copy(
+                sessionToken = latest.sessionToken,
+                useTls = latest.isTlsEnabled,
+                certSha256 = latest.certSha256.ifBlank { null }
+            )
+        } else {
+            stored
+        }
+        _h264Telemetry.value = H264StreamTelemetry.Connecting
         h264StreamJob?.cancel()
         h264StreamJob = viewModelScope.launch {
             h264StreamClient.streamToSurface(
@@ -558,6 +716,8 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun detachH264Surface() {
+        attachedH264Surface = null
+        runCatching { streamWifiLock?.takeIf { it.isHeld }?.release() }
         h264StreamJob?.cancel()
         h264StreamJob = null
         audioStreamJob?.cancel()
@@ -662,6 +822,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        runCatching { streamWifiLock?.takeIf { it.isHeld }?.release() }
         shadowCastDetector.stopMonitoring()
         shadowCastAudioPassthrough.stop()
         stopH264Stream()

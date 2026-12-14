@@ -288,9 +288,12 @@ class HomeLinkHostClient {
     fun listenForLinuxHosts(durationMs: Long = 5000L): Flow<LinuxHostStatus> = flow {
         val seen = HashSet<String>()
 
-        // Immediately probe the 1-foot Direct Ethernet default IP (10.42.0.1)
-        fetchStatus("10.42.0.1", DEFAULT_API_PORT)?.let { direct ->
-            if (seen.add(direct.ipAddress)) emit(direct)
+        // Immediately probe the router-free addresses: direct Ethernet cable (10.42.0.1) and the
+        // Steam Machine's own Wi-Fi hotspot (10.43.0.1)
+        for (directIp in listOf("10.42.0.1", "10.43.0.1")) {
+            fetchStatus(directIp, DEFAULT_API_PORT)?.let { direct ->
+                if (seen.add(direct.ipAddress)) emit(direct)
+            }
         }
 
         val endTime = System.currentTimeMillis() + durationMs

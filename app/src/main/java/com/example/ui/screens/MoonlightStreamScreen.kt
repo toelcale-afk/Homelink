@@ -152,7 +152,7 @@ fun MoonlightStreamScreen(
 
     var manualIp by remember(preferences.lastDirectCableIp) { mutableStateOf(preferences.lastDirectCableIp) }
     var selectedFps by remember { mutableIntStateOf(60) }
-    var bitrateMbps by remember { mutableIntStateOf(25) }
+    var bitrateMbps by remember { mutableIntStateOf(20) } // 20 Mbps 1080p60 is steadier on Wi-Fi than 25
     var pairingTarget by remember { mutableStateOf<LinuxHostStatus?>(null) }
 
     BoxWithConstraints(
@@ -441,7 +441,7 @@ fun MoonlightStreamScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                remoteApps.forEach { app ->
+                                remoteApps.filterNot { it.id.startsWith("game_") }.forEach { app ->
                                     Card(
                                         onClick = {
                                             if (!activeHost.isPaired) {
@@ -476,6 +476,57 @@ fun MoonlightStreamScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = SignalEmerald
                                             )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val steamGames = remoteApps.filter { it.id.startsWith("game_") }
+                            if (steamGames.isNotEmpty()) {
+                                Text(
+                                    text = "Your Steam Games",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    steamGames.forEach { game ->
+                                        Card(
+                                            onClick = {
+                                                if (!activeHost.isPaired) {
+                                                    pairingTarget = activeHost
+                                                } else {
+                                                    onLaunchApp(activeHost, game, streamW, streamH, selectedFps, bitrateMbps)
+                                                }
+                                            },
+                                            shape = MaterialTheme.shapes.medium,
+                                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("launch_app_${game.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.SportsEsports,
+                                                    contentDescription = null,
+                                                    tint = ElectricCyan
+                                                )
+                                                Text(
+                                                    text = game.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "Play",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = SignalEmerald
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -802,6 +853,16 @@ private fun HardwareH264PlayerStage(
                         )
                         Text("${telemetry.fps} FPS", style = MaterialTheme.typography.labelMedium, color = SignalEmerald)
                         Text("${"%.1f".format(telemetry.bitrateMbps)} Mbps", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                        if (telemetry.isUdp) {
+                            Text(
+                                "UDP • ${"%.1f".format(telemetry.lossPercent)}% loss",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (telemetry.lossPercent > 2.0) FaultCoral else SignalEmerald
+                            )
+                        }
+                        if (telemetry.decodeLatencyMs > 0) {
+                            Text("${telemetry.decodeLatencyMs} ms decode", style = MaterialTheme.typography.labelMedium, color = TelemetryAmber)
+                        }
                     }
                     is H264StreamTelemetry.Connecting, null -> {
                         Text("Establishing TLS 1080p…", style = MaterialTheme.typography.labelSmall, color = TelemetryAmber)
