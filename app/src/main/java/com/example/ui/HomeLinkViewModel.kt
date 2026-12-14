@@ -649,8 +649,27 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
         attachedH264Surface?.takeIf { it.isValid }?.let { attachH264Surface(it) }
     }
 
+    /**
+     * Keeps Wi-Fi out of power-save and in its low-latency mode while video plays (phones mostly;
+     * a no-op where the system does not support it).
+     */
+    private val streamWifiLock: android.net.wifi.WifiManager.WifiLock? by lazy {
+        runCatching {
+            val wifi = getApplication<Application>().applicationContext
+                .getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val mode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "HomeLink:stream").apply { setReferenceCounted(false) }
+        }.getOrNull()
+    }
+
     fun attachH264Surface(surface: Surface) {
         attachedH264Surface = surface
+        runCatching { streamWifiLock?.acquire() }
         val stored = _activeH264Session.value ?: return
         // Always stream with the newest pairing for this host, never a token from an older pairing
         val latest = pairedSessions[stored.host.ipAddress]
@@ -698,6 +717,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
 
     fun detachH264Surface() {
         attachedH264Surface = null
+        runCatching { streamWifiLock?.takeIf { it.isHeld }?.release() }
         h264StreamJob?.cancel()
         h264StreamJob = null
         audioStreamJob?.cancel()
@@ -802,6 +822,7 @@ class HomeLinkViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        runCatching { streamWifiLock?.takeIf { it.isHeld }?.release() }
         shadowCastDetector.stopMonitoring()
         shadowCastAudioPassthrough.stop()
         stopH264Stream()

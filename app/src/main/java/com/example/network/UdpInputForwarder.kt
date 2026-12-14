@@ -59,7 +59,10 @@ class UdpInputForwarder {
         senderJob = scope.launch {
             try {
                 val addr = InetAddress.getByName(cleanIp)
-                val sock = DatagramSocket()
+                val sock = DatagramSocket().apply {
+                    // DSCP EF: Wi-Fi (WMM) sends input in its fastest queue, ahead of the video stream
+                    runCatching { trafficClass = 0xB8 }
+                }
                 targetAddress = addr
                 targetPort = inputPort
                 socket = sock
