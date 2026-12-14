@@ -473,6 +473,219 @@ class HomeLinkProtocolAndHostTest {
         }
     }
 
+    /**
+     * The Wi-Fi path: pairs, asks for UDP video, then receives real encrypted video packets while
+     * throwing away 5% of them, as bad Wi-Fi would. The parity packets must rebuild most losses and
+     * whole frames (with a keyframe and SPS/PPS) must still come out. Needs ffmpeg and Xvfb.
+     */
+    @Test
+    fun liveLinuxHost_udpVideoSurvivesPacketLoss() = runBlocking {
+        org.junit.Assume.assumeTrue("needs ffmpeg and Xvfb", commandExists("ffmpeg") && commandExists("Xvfb"))
+        val display = ":88"
+        val xvfb = ProcessBuilder("Xvfb", display, "-screen", "0", "1280x800x24")
+            .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+        val tmpDir = Files.createTempDirectory("homelink_e2e_udp_").toFile()
+        val pyFile = File(tmpDir, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+        val pb = ProcessBuilder("python3", pyFile.absolutePath, "--pin", "1928")
+            .redirectErrorStream(true).redirectOutput(File(tmpDir, "host.log"))
+        pb.environment()["HOMELINK_DATA_DIR"] = tmpDir.absolutePath
+        pb.environment()["DISPLAY"] = display
+        pb.environment().remove("WAYLAND_DISPLAY")
+        pb.environment()["XDG_SESSION_TYPE"] = "x11"
+        val serverProc = pb.start()
+        val udp = java.net.DatagramSocket(0).apply { soTimeout = 200; receiveBufferSize = 4 shl 20 }
+        // Announce a different port than the one we listen on, like an app behind NAT: video must
+        // follow the app's "hello" packets back to the real socket.
+        val decoy = java.net.DatagramSocket(0)
+        try {
+            val client = HomeLinkHostClient()
+            var status = client.fetchStatus("127.0.0.1")
+            var attempts = 0
+            while (status == null && attempts < 25) {
+                Thread.sleep(200)
+                status = client.fetchStatus("127.0.0.1")
+                attempts++
+            }
+            assertNotNull("HomeLink Linux Host failed to start", status)
+            val pair = client.pairWithPin("127.0.0.1", "1928", useTls = status!!.isTlsEnabled,
+                expectedCertSha256 = status.certSha256.ifBlank { null })
+            val session = (pair as PairHostResult.Paired).session
+
+            val factory = HomeLinkCrypto.createPinnedSslSocketFactory(session.certSha256)
+            val tcp = (factory.createSocket() as SSLSocket).apply {
+                connect(InetSocketAddress("127.0.0.1", HomeLinkHostClient.DEFAULT_H264_PORT), 2000)
+                startHandshake()
+                soTimeout = 10000
+            }
+            tcp.use { sock ->
+                val hello = JSONObject().put("w", 1280).put("h", 720).put("fps", 30).put("mbps", 6)
+                    .put("token", session.sessionToken).put("transport", "udp").put("udp_port", decoy.localPort)
+                    .toString() + "\n"
+                sock.getOutputStream().write(hello.toByteArray())
+                sock.getOutputStream().flush()
+                val line = StringBuilder()
+                while (true) {
+                    val b = sock.getInputStream().read()
+                    if (b == -1 || b == '\n'.code) break
+                    line.append(b.toChar())
+                }
+                val reply = JSONObject(line.toString())
+                assertEquals("udp", reply.getString("transport"))
+                val videoKey = HomeLinkCrypto.hexToBytes(reply.getString("key"))
+                val receiver = com.example.network.UdpVideoReceiver(videoKey)
+                val hostPort = reply.getInt("port")
+                for (i in 0L until 3L) {
+                    val h = com.example.network.UdpVideoReceiver.helloPacket(videoKey, i)
+                    udp.send(java.net.DatagramPacket(h, h.size, java.net.InetAddress.getByName("127.0.0.1"), hostPort))
+                }
+                // A forged hello (wrong key) must not redirect the video
+                val forged = com.example.network.UdpVideoReceiver.helloPacket(ByteArray(32), 9)
+                decoy.send(java.net.DatagramPacket(forged, forged.size, java.net.InetAddress.getByName("127.0.0.1"), hostPort))
+                var frames = 0
+                var keyFrames = 0
+                var configs = 0
+                val assembler = com.example.network.H264FrameAssembler(
+                    onConfig = { _, _ -> configs++ },
+                    onFrame = { _, isKey -> frames++; if (isKey) keyFrames++ }
+                )
+                val depacketizer = com.example.network.RtpH264Depacketizer(
+                    onNal = { d, l -> assembler.onNalUnit(d, l) },
+                    onFrameEnd = { assembler.endFrame() }
+                )
+                val rnd = kotlin.random.Random(42)
+                val buf = ByteArray(2048)
+                val packet = java.net.DatagramPacket(buf, buf.size)
+                var datagrams = 0
+                var dropped = 0
+                val deadline = System.currentTimeMillis() + 6000
+                var lastReport = System.currentTimeMillis()
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        udp.receive(packet)
+                        datagrams++
+                        if (rnd.nextDouble() < 0.05) {
+                            dropped++
+                        } else {
+                            receiver.onDatagram(packet.data, packet.length, System.currentTimeMillis()).forEach(depacketizer::feed)
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                    }
+                    receiver.poll(System.currentTimeMillis()).forEach(depacketizer::feed)
+                    if (System.currentTimeMillis() - lastReport > 1000) {
+                        lastReport = System.currentTimeMillis()
+                        sock.getOutputStream().write("{\"lost\":${receiver.lost},\"recv\":${receiver.received}}\n".toByteArray())
+                        sock.getOutputStream().flush()
+                    }
+                }
+                assertEquals("Every packet must pass its authenticity check", 0L, receiver.rejected)
+                assertTrue("Expected video packets, got $datagrams", datagrams > 100)
+                assertTrue("Some packets should have been dropped by the test", dropped > 0)
+                assertTrue("Parity packets should rebuild lost packets (recovered=${receiver.recovered}, dropped=$dropped)",
+                    receiver.recovered > 0)
+                assertTrue("Decoder must get SPS/PPS", configs >= 1)
+                assertTrue("Expected a keyframe", keyFrames >= 1)
+                assertTrue("Expected most frames to come through, got $frames", frames >= 60)
+                println("UDP test: datagrams=$datagrams dropped=$dropped recovered=${receiver.recovered} lost=${receiver.lost} frames=$frames keyframes=$keyFrames")
+            }
+        } finally {
+            udp.close()
+            decoy.close()
+            serverProc.destroy()
+            serverProc.waitFor(3, TimeUnit.SECONDS)
+            if (serverProc.isAlive) serverProc.destroyForcibly()
+            xvfb.destroy()
+            println(File(tmpDir, "host.log").takeIf { it.exists() }?.readText()?.takeLast(1500))
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * The host's real UDP video sender (Python) packs 3,000 fake RTP packets of random sizes; the app's
+     * receiver gets them with packets dropped at random. Every group that lost at most one packet must
+     * come back byte-for-byte, in order.
+     */
+    @Test
+    fun udpVideoFec_rebuildsSingleLossesExactly() {
+        val tmpDir = Files.createTempDirectory("homelink_fec_").toFile()
+        try {
+            val pyFile = File(tmpDir, "homelink_server.py").apply { writeText(extractEmbeddedServerPy()) }
+            val py = """
+import os, struct, sys, random
+sys.path.insert(0, sys.argv[1])
+import homelink_server as s
+class Cap:
+    def __init__(self): self.out = []
+    def sendto(self, pkt, dest): self.out.append(pkt)
+random.seed(7)
+key = bytes(range(32))
+cap = Cap()
+snd = s.UdpVideoSender(cap, ('x', 1), key)
+orig = []
+for i in range(3000):
+    n = random.randint(20, 1200)
+    rtp = bytes([0x80, 0x60 | (0x80 if random.random() < 0.12 else 0)]) + os.urandom(n)
+    marker = bool(rtp[1] & 0x80)
+    orig.append(rtp)
+    snd.add(rtp, marker)
+with open(sys.argv[2], 'wb') as f:
+    for p in cap.out: f.write(struct.pack('>H', len(p)) + p)
+with open(sys.argv[3], 'wb') as f:
+    for p in orig: f.write(struct.pack('>H', len(p)) + p)
+""".trimIndent()
+            val pkts = File(tmpDir, "pkts.bin")
+            val orig = File(tmpDir, "orig.bin")
+            val pb = ProcessBuilder("python3", "-c", py, tmpDir.absolutePath, pkts.absolutePath, orig.absolutePath)
+                .redirectErrorStream(true)
+            pb.environment()["HOMELINK_DATA_DIR"] = File(tmpDir, "data").absolutePath
+            val proc = pb.start()
+            val log = proc.inputStream.bufferedReader().readText()
+            assertEquals("python failed: $log", 0, proc.waitFor())
+
+            fun readFramed(f: File): List<ByteArray> {
+                val b = f.readBytes()
+                val list = ArrayList<ByteArray>()
+                var p = 0
+                while (p < b.size) {
+                    val n = ((b[p].toInt() and 0xFF) shl 8) or (b[p + 1].toInt() and 0xFF)
+                    list += b.copyOfRange(p + 2, p + 2 + n)
+                    p += 2 + n
+                }
+                return list
+            }
+            val packets = readFramed(pkts)
+            val originals = readFramed(orig)
+
+            val receiver = com.example.network.UdpVideoReceiver(ByteArray(32) { it.toByte() })
+            val rnd = kotlin.random.Random(11)
+            val got = ArrayList<ByteArray>()
+            var now = 0L
+            var dropped = 0
+            for (p in packets) {
+                now += 1
+                if (rnd.nextDouble() < 0.03) { dropped++; continue }
+                got += receiver.onDatagram(p, p.size, now)
+            }
+            got += receiver.poll(now + 1000)
+            got += receiver.poll(now + 2000)
+
+            assertEquals(0L, receiver.rejected)
+            assertTrue("dropped=$dropped", dropped > 50)
+            assertTrue("Most single losses must be rebuilt (recovered=${receiver.recovered})", receiver.recovered > dropped / 3)
+            // Everything that came out must be an original packet, in the original order
+            var cursor = 0
+            for (g in got) {
+                while (cursor < originals.size && !originals[cursor].contentEquals(g)) cursor++
+                assertTrue("Output packet not found in order", cursor < originals.size)
+                cursor++
+            }
+            val delivered = got.size.toDouble() / originals.size
+            assertTrue("Expected >= 99% of packets after repair with 3% loss, got ${"%.3f".format(delivered)}", delivered >= 0.99)
+            println("FEC test: packets=${packets.size} dropped=$dropped recovered=${receiver.recovered} lost=${receiver.lost} delivered=${"%.4f".format(delivered)}")
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
     @Test
     fun encryptedUdpPackets_roundTripAndCrossVerifyWithPython() {
         val keyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

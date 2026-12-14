@@ -853,6 +853,13 @@ private fun HardwareH264PlayerStage(
                         )
                         Text("${telemetry.fps} FPS", style = MaterialTheme.typography.labelMedium, color = SignalEmerald)
                         Text("${"%.1f".format(telemetry.bitrateMbps)} Mbps", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                        if (telemetry.isUdp) {
+                            Text(
+                                "UDP • ${"%.1f".format(telemetry.lossPercent)}% loss",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (telemetry.lossPercent > 2.0) FaultCoral else SignalEmerald
+                            )
+                        }
                         if (telemetry.decodeLatencyMs > 0) {
                             Text("${telemetry.decodeLatencyMs} ms decode", style = MaterialTheme.typography.labelMedium, color = TelemetryAmber)
                         }

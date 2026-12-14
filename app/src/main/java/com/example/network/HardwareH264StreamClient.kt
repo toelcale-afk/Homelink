@@ -26,7 +26,10 @@ sealed class H264StreamTelemetry {
         val height: Int,
         val isEncrypted: Boolean,
         /** Average time from a frame arriving on this device to it being shown, in ms. */
-        val decodeLatencyMs: Int = 0
+        val decodeLatencyMs: Int = 0,
+        /** Share of video packets lost for good (after error repair) in the last second; UDP only. */
+        val lossPercent: Double = 0.0,
+        val isUdp: Boolean = false
     ) : H264StreamTelemetry()
 
     data class Error(val message: String) : H264StreamTelemetry()
@@ -167,6 +170,7 @@ class HardwareH264StreamClient {
         const val READ_TIMEOUT_MS = 500
         const val MAX_INPUT_WAITS = 12 // ~100 ms worst case before giving up on one frame
         const val NO_PICTURE_TIMEOUT_MS = 8000L
+        const val UDP_POLL_MS = 5
     }
 
     fun streamToSurface(
@@ -179,11 +183,23 @@ class HardwareH264StreamClient {
         sessionToken: String,
         useTls: Boolean,
         expectedCertSha256: String?,
-        surface: Surface
+        surface: Surface,
+        preferUdp: Boolean = true
     ): Flow<H264StreamTelemetry> = flow {
         emit(H264StreamTelemetry.Connecting)
 
         var socket: Socket? = null
+        // UDP video (with error repair) when the host supports it: lost Wi-Fi packets don't stall it like TCP
+        val udpSocket: java.net.DatagramSocket? = if (preferUdp) {
+            runCatching {
+                java.net.DatagramSocket(0).apply {
+                    receiveBufferSize = 4 shl 20
+                    soTimeout = UDP_POLL_MS
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
         var codec: MediaCodec? = null
 
         try {
@@ -214,6 +230,7 @@ class HardwareH264StreamClient {
                 .put("fps", fps)
                 .put("mbps", bitrateMbps)
                 .put("token", sessionToken)
+                .apply { udpSocket?.let { put("transport", "udp").put("udp_port", it.localPort) } }
                 .toString() + "\n"
             activeSocket.getOutputStream().write(handshake.toByteArray(Charsets.UTF_8))
             activeSocket.getOutputStream().flush()
@@ -323,6 +340,122 @@ class HardwareH264StreamClient {
                 }
             )
 
+            // A host that speaks UDP answers with one JSON line; an older host just starts sending
+            // H.264 over this connection. Look at the first byte to tell which.
+            var firstByte = -1
+            while (currentCoroutineContext().isActive && firstByte < 0) {
+                try {
+                    firstByte = input.read()
+                    if (firstByte < 0) break
+                } catch (_: SocketTimeoutException) {
+                    if (System.currentTimeMillis() - streamStartMs > NO_PICTURE_TIMEOUT_MS) break
+                }
+            }
+            if (udpSocket != null && firstByte == '{'.code) {
+                val line = StringBuilder("{")
+                while (line.length < 4096) {
+                    val b = try { input.read() } catch (_: SocketTimeoutException) { continue }
+                    if (b == -1 || b == '\n'.code) break
+                    line.append(b.toChar())
+                }
+                val reply = JSONObject(line.toString())
+                val videoKey = HomeLinkCrypto.hexToBytes(reply.getString("key"))
+                val receiver = UdpVideoReceiver(videoKey)
+                val hostVideoPort = reply.optInt("port", 0)
+                var helloCount = 0L
+                var lastHelloMs = 0L
+                val depacketizer = RtpH264Depacketizer(
+                    onNal = { data, len -> assembler.onNalUnit(data, len) },
+                    onFrameEnd = { assembler.endFrame() } // marker bit: decode now, don't wait for the next frame
+                )
+                val hostClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                Thread {
+                    // The TLS connection stays open as the control channel; the host closing it ends the stream
+                    try {
+                        while (true) {
+                            val b = try { input.read() } catch (_: SocketTimeoutException) { continue }
+                            if (b == -1) break
+                        }
+                    } catch (_: Exception) {
+                    }
+                    hostClosed.set(true)
+                }.apply { isDaemon = true; name = "homelink-video-control" }.start()
+                val out = activeSocket.getOutputStream()
+                val packet = java.net.DatagramPacket(ByteArray(2048), 2048)
+                var lostAtLastReport = 0L
+                var receivedAtLastReport = 0L
+                while (currentCoroutineContext().isActive && !hostClosed.get()) {
+                    val now = System.currentTimeMillis()
+                    // Hello every 200 ms until video flows, then each second to keep the NAT path open
+                    if (hostVideoPort in 1..65535 && now - lastHelloMs >= (if (receiver.received == 0L) 200L else 1000L)) {
+                        lastHelloMs = now
+                        runCatching {
+                            val hello = UdpVideoReceiver.helloPacket(videoKey, helloCount++)
+                            udpSocket.send(java.net.DatagramPacket(hello, hello.size, activeSocket.inetAddress, hostVideoPort))
+                        }
+                    }
+                    try {
+                        udpSocket.receive(packet)
+                        bytesInWindow += packet.length
+                        totalBytes += packet.length
+                        receiver.onDatagram(packet.data, packet.length, System.currentTimeMillis()).forEach(depacketizer::feed)
+                    } catch (_: SocketTimeoutException) {
+                        receiver.poll(System.currentTimeMillis()).forEach(depacketizer::feed)
+                    }
+                    activeCodec?.let { drainOutput(it) }
+
+                    if (totalFramesDecoded == 0L && now - streamStartMs > NO_PICTURE_TIMEOUT_MS) {
+                        emit(
+                            H264StreamTelemetry.Error(
+                                if (totalBytes == 0L) {
+                                    "Connected, but no video packets arrived over UDP. A firewall on this device or network may block them."
+                                } else {
+                                    "Received ${totalBytes / 1024} KB of video over UDP but no picture yet."
+                                }
+                            )
+                        )
+                        return@flow
+                    }
+                    val elapsed = now - windowStartMs
+                    if (elapsed >= 1000L) {
+                        val lostNow = receiver.lost - lostAtLastReport
+                        val receivedNow = receiver.received - receivedAtLastReport
+                        lostAtLastReport = receiver.lost
+                        receivedAtLastReport = receiver.received
+                        // Loss report: the host lowers the bitrate when Wi-Fi keeps dropping packets
+                        runCatching {
+                            out.write("{\"lost\":$lostNow,\"recv\":$receivedNow}\n".toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                        if (totalFramesDecoded > 0L) {
+                            val liveFps = ((framesInWindow * 1000L) / elapsed).toInt()
+                            val mbps = (bytesInWindow * 8.0) / (elapsed * 1000.0)
+                            val decodeMs = if (latencyCount > 0) (latencySumMs / latencyCount).toInt() else 0
+                            val lossPct = if (lostNow + receivedNow > 0) 100.0 * lostNow / (lostNow + receivedNow) else 0.0
+                            emit(
+                                H264StreamTelemetry.Live(
+                                    liveFps, mbps, width, height, isEncrypted = true,
+                                    decodeLatencyMs = decodeMs, lossPercent = lossPct, isUdp = true
+                                )
+                            )
+                        }
+                        latencySumMs = 0L
+                        latencyCount = 0
+                        framesInWindow = 0
+                        bytesInWindow = 0L
+                        windowStartMs = now
+                    }
+                }
+                if (hostClosed.get() && currentCoroutineContext().isActive) {
+                    emit(H264StreamTelemetry.Error("HomeLink Host ended the video stream."))
+                }
+                return@flow
+            }
+            if (firstByte >= 0) {
+                totalBytes++
+                parser.feed(byteArrayOf(firstByte.toByte()), 1) { data, len, _ -> assembler.onNalUnit(data, len) }
+            }
+
             while (currentCoroutineContext().isActive) {
                 val n = try {
                     input.read(readBuf)
@@ -396,6 +529,10 @@ class HardwareH264StreamClient {
             }
             try {
                 socket?.close()
+            } catch (_: Exception) {
+            }
+            try {
+                udpSocket?.close()
             } catch (_: Exception) {
             }
         }
